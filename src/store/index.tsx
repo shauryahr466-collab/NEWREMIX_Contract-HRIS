@@ -146,8 +146,28 @@ interface StoreState {
   deleteZkDevice: (id: string) => Promise<void>;
   mapZkUser: (mapping: Omit<ZkUserMapping, 'id' | 'mappedAt'>) => Promise<void>;
   unmapZkUser: (id: string) => Promise<void>;
-  syncZkDevice: (deviceId: string, fullRead?: boolean) => Promise<{ success: boolean; recordsRead: number; newRecords: number; duplicates: number }>;
-  syncAllZkDevices: (fullRead?: boolean) => Promise<{ success: boolean; devicesPolled: number; totalNew: number; totalRead: number; reachableDevices: number }>;
+  syncZkDevice: (deviceId: string, fullRead?: boolean) => Promise<{
+    success: boolean;
+    recordsRead: number;
+    newRecords: number;
+    duplicates: number;
+    failedRecords?: number;
+    totalInDatabase?: number;
+    connectionStatus?: 'Connected' | 'Not Connected';
+    syncStatus?: 'Successful' | 'Partial' | 'Failed' | 'Not Connected';
+    message?: string;
+  }>;
+  syncAllZkDevices: (fullRead?: boolean) => Promise<{
+    success: boolean;
+    devicesPolled: number;
+    totalNew: number;
+    totalRead: number;
+    totalDup?: number;
+    totalFailed?: number;
+    totalInDatabase?: number;
+    reachableDevices: number;
+    message?: string;
+  }>;
   reconcileSystemZkData: () => Promise<{ success: boolean; mappingsCreated: number; unmappedResolved: number; punchesAdded: number }>;
   resolveUnmappedPunches: (deviceUserId: string, employeeId: string) => Promise<void>;
   clearZkSyncLogs: () => Promise<void>;
@@ -1926,12 +1946,23 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
   const syncZkDevice = useCallback(async (deviceId: string, fullRead = false) => {
     const targetDev = zkDevices.find(d => d.id === deviceId);
-    if (!targetDev) return { success: false, recordsRead: 0, newRecords: 0, duplicates: 0 };
+    if (!targetDev) {
+      return {
+        success: false,
+        recordsRead: 0,
+        newRecords: 0,
+        duplicates: 0,
+        failedRecords: 0,
+        totalInDatabase: punches.length,
+        connectionStatus: 'Not Connected' as const,
+        syncStatus: 'Not Connected' as const
+      };
+    }
 
     const tId = toast.loading(
       fullRead
-        ? `Running full read on "${targetDev.name}" (${targetDev.ip})...`
-        : `Checking "${targetDev.name}" (${targetDev.ip}) & syncing new punches to SQLite...`
+        ? `Running full read on "${targetDev.name}" (${targetDev.ip}) into PunchLogs.db...`
+        : `Checking "${targetDev.name}" (${targetDev.ip}) & syncing punches to PunchLogs.db...`
     );
     try {
       const response = await authFetch('/api/zk/fetch-device', {
@@ -1945,20 +1976,34 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         })
       });
       const resData = await response.json();
-      await refreshZkTablesFromSqlite();
+      const refreshed = await refreshZkTablesFromSqlite();
 
       const recordsRead = Number(resData?.recordsRead || 0);
       const newRecords = Number(resData?.newRecords || 0);
       const duplicates = Number(resData?.duplicates || 0);
+      const failedRecords = Number(resData?.failedRecords || 0);
+      const totalInDatabase = Number(resData?.totalInDatabase ?? refreshed?.punches?.length ?? 0);
+      const connectionStatus: 'Connected' | 'Not Connected' =
+        resData?.connectionStatus || (resData?.reachable === false ? 'Not Connected' : 'Connected');
+      const syncStatus: 'Successful' | 'Partial' | 'Failed' | 'Not Connected' =
+        resData?.syncStatus || (resData?.success ? (failedRecords > 0 ? 'Partial' : 'Successful') : connectionStatus === 'Not Connected' ? 'Not Connected' : 'Failed');
+
+      const defaultMsg =
+        syncStatus === 'Partial'
+          ? `Synchronization partially completed. ${newRecords} new records inserted, ${duplicates} duplicate records skipped, ${failedRecords} failed.`
+          : `Synchronization completed successfully. ${newRecords} new records inserted and ${duplicates} duplicate records skipped.`;
+
+      const feedbackMessage = resData?.message || defaultMsg;
 
       if (resData?.success) {
-        toast.success(
-          resData.message || `Synced ${targetDev.name}: ${recordsRead} read, ${newRecords} new stored in SQLite (${duplicates} duplicates)`,
-          { id: tId }
-        );
+        if (syncStatus === 'Partial') {
+          toast.warning(feedbackMessage, { id: tId });
+        } else {
+          toast.success(feedbackMessage, { id: tId });
+        }
       } else {
         toast.warning(
-          resData?.error || `Device ${targetDev.name} unreachable from server host; status logged in SQLite`,
+          resData?.error || feedbackMessage || `Device ${targetDev.name} is not connected on LAN; status logged in PunchLogs.db`,
           { id: tId }
         );
       }
@@ -1967,19 +2012,34 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         success: Boolean(resData?.success),
         recordsRead,
         newRecords,
-        duplicates
+        duplicates,
+        failedRecords,
+        totalInDatabase,
+        connectionStatus,
+        syncStatus,
+        message: feedbackMessage
       };
     } catch (e: any) {
-      toast.error(`Failed to poll ${targetDev.name}: ${e?.message || 'Network error'}`, { id: tId });
-      return { success: false, recordsRead: 0, newRecords: 0, duplicates: 0 };
+      const errMsg = `Failed to poll ${targetDev.name}: ${e?.message || 'Network error'}`;
+      toast.error(errMsg, { id: tId });
+      return {
+        success: false,
+        recordsRead: 0,
+        newRecords: 0,
+        duplicates: 0,
+        failedRecords: 0,
+        connectionStatus: 'Not Connected' as const,
+        syncStatus: 'Failed' as const,
+        message: errMsg
+      };
     }
-  }, [zkDevices, refreshZkTablesFromSqlite]);
+  }, [zkDevices, punches.length, refreshZkTablesFromSqlite]);
 
   const syncAllZkDevices = useCallback(async (fullRead = false) => {
     const tId = toast.loading(
       fullRead
-        ? 'Running full log download across all active ZKTeco terminals...'
-        : 'Checking ZKTeco terminals for new punches & syncing to SQLite...'
+        ? 'Running full log download across all active ZKTeco terminals into PunchLogs.db...'
+        : 'Checking ZKTeco terminals for new punches & syncing to PunchLogs.db...'
     );
     try {
       const response = await authFetch('/api/zk/fetch-all', {
@@ -1991,18 +2051,35 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         })
       });
       const resData = await response.json();
-      await refreshZkTablesFromSqlite();
+      const refreshed = await refreshZkTablesFromSqlite();
 
       const devicesPolled = Number(resData?.devicesPolled || 0);
       const totalNew = Number(resData?.totalNew || 0);
       const totalRead = Number(resData?.totalRead || 0);
+      const totalDup = Number(
+        resData?.totalDup ??
+        (Array.isArray(resData?.results)
+          ? resData.results.reduce((s: number, r: any) => s + Number(r?.duplicates || 0), 0)
+          : 0)
+      );
+      const totalFailed = Array.isArray(resData?.results)
+        ? resData.results.reduce((s: number, r: any) => s + Number(r?.failedRecords || 0), 0)
+        : 0;
+      const totalInDatabase = Number(resData?.totalInDatabase ?? resData?.totalSystemLogs ?? refreshed?.punches?.length ?? 0);
       const reachableDevices = Number(resData?.reachableDevices || 0);
 
+      const feedbackMessage =
+        resData?.message ||
+        `Synchronization completed successfully. ${totalNew} new records inserted and ${totalDup} duplicate records skipped.`;
+
       if (resData?.success) {
-        toast.success(
-          resData.message || `Downloaded logs from ${devicesPolled} terminals (${reachableDevices} reachable) · ${totalNew} new punches saved to SQLite`,
-          { id: tId }
-        );
+        if (reachableDevices === 0 && devicesPolled > 0) {
+          toast.warning(`No active devices connected (${devicesPolled} polled). Verify terminal LAN power & cabling.`, { id: tId });
+        } else if (totalFailed > 0) {
+          toast.warning(feedbackMessage, { id: tId });
+        } else {
+          toast.success(feedbackMessage, { id: tId });
+        }
       } else {
         toast.error(resData?.error || 'Failed to download ZKTeco logs', { id: tId });
       }
@@ -2012,16 +2089,30 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         devicesPolled,
         totalNew,
         totalRead,
-        reachableDevices
+        totalDup,
+        totalFailed,
+        totalInDatabase,
+        reachableDevices,
+        message: feedbackMessage
       };
     } catch (e: any) {
-      toast.error(`Batch ZKT poll error: ${e?.message || 'Network error'}`, { id: tId });
-      return { success: false, devicesPolled: 0, totalNew: 0, totalRead: 0, reachableDevices: 0 };
+      const errMsg = `Batch ZKT poll error: ${e?.message || 'Network error'}`;
+      toast.error(errMsg, { id: tId });
+      return {
+        success: false,
+        devicesPolled: 0,
+        totalNew: 0,
+        totalRead: 0,
+        totalDup: 0,
+        totalFailed: 0,
+        reachableDevices: 0,
+        message: errMsg
+      };
     }
   }, [refreshZkTablesFromSqlite]);
 
   const reconcileSystemZkData = useCallback(async () => {
-    const tId = toast.loading('Reconciling Active Employees, mappings, and unmapped punches in SQLite...');
+    const tId = toast.loading('Reconciling Active Employees, mappings, and unmapped punches in PunchLogs.db...');
     try {
       const response = await authFetch('/api/zk/reconcile-system', {
         method: 'POST',
@@ -2062,10 +2153,28 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         return;
       }
 
-      // 1. Save mapping to SQLite
+      // 1. Save mapping to Database.db
       await mapZkUser({ deviceUserId: cleanTargetId, employeeId });
 
-      // 2. Fetch pending unmapped punches from SQLite
+      // 2. Promote unmapped rows directly in PunchLogs.db via server reconciliation
+      try {
+        const reconRes = await authFetch('/api/zk/reconcile-system', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' }
+        });
+        const reconData = await reconRes.json();
+        if (reconRes.ok && reconData?.success) {
+          await refreshZkTablesFromSqlite();
+          toast.success(
+            `Mapped ${reconData.punchesAdded || 0} punches for biometric ID #${cleanTargetId} to ${emp?.name || employeeId} in PunchLogs.db`
+          );
+          return;
+        }
+      } catch {
+        // Fallback below if offline
+      }
+
+      // 3. Fallback client-side promotion
       const localUnmapped = await fetchLocalTable<ZkUnmappedPunch>('zk_unmapped_punches');
       const allUnmapped = (localUnmapped && localUnmapped.length > 0) ? localUnmapped : zkUnmappedPunches;
 
@@ -2077,7 +2186,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       });
 
       if (pendingPunches.length === 0) {
-        toast.info(`Mapping saved to SQLite! No historical pending punches found for biometric user ${cleanTargetId}`);
+        toast.info(`Mapping saved! No historical pending punches found for biometric user ${cleanTargetId}`);
         return;
       }
 
@@ -2103,11 +2212,16 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         newPunchesToSave.push({
           id: punchId,
           employeeId,
+          employeeNo: p.deviceUserId,
+          employeeName: emp?.name,
+          department: emp?.department,
           punchDatetime: punchDateTime,
           deviceId: p.deviceId,
           deviceName: p.deviceName || 'ZKTeco Device',
           deviceIP: p.deviceIP || '192.168.117.200',
           deviceUserId: p.deviceUserId,
+          verifyCode: (p as any).verifyCode ?? 0,
+          workCode: (p as any).workCode ?? 0,
           source: 'ZKTeco',
           syncTime: new Date().toISOString(),
           transactionId: p.transactionId,
@@ -2138,11 +2252,11 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         return next;
       });
 
-      toast.success(`Mapped ${newPunchesToSave.length} punches to ${emp?.name || employeeId} and stored in SQLite`);
+      toast.success(`Mapped ${newPunchesToSave.length} punches to ${emp?.name || employeeId} and stored in PunchLogs.db`);
     } catch (e: any) {
       toast.error(e?.message || 'Failed to resolve unmapped punches');
     }
-  }, [mapZkUser, employees, zkUnmappedPunches, punches, computePunchesDigest]);
+  }, [mapZkUser, employees, zkUnmappedPunches, punches, computePunchesDigest, refreshZkTablesFromSqlite]);
 
   // Auto-resolve pending unmapped punches ONLY against Active Employees in Directory
   useEffect(() => {

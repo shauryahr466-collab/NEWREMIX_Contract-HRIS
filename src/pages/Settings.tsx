@@ -254,7 +254,7 @@ export function SettingsPage() {
     const url = URL.createObjectURL(blob);
     const link = document.createElement('a');
     link.href = url;
-    link.download = `Attendance_System_Backup_${format(new Date(), 'yyyyMMdd')}.json`;
+    link.download = 'Attendance_System_Backup.json';
     document.body.appendChild(link);
     link.click();
     document.body.removeChild(link);
@@ -1372,10 +1372,10 @@ export function SettingsPage() {
                       className="w-full justify-start gap-3"
                       onClick={async () => {
                         const res = await authFetch('/api/local/backup', { method: 'POST' }).then((r) => r.json());
-                        toast.success(res.message || 'Local backup saved to E:\\SHRM_HRIS\\backups\\');
+                        toast.success(res.message || 'Single SQLite backup file updated cleanly.');
                       }}
                     >
-                      <Database size={14} /> Create On-Demand SQLite Backup
+                      <Database size={14} /> Update Single SQLite Backup
                     </Button>
                   </div>
                 </Card>

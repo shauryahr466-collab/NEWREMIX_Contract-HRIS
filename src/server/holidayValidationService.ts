@@ -5,6 +5,13 @@ import {
   withSqliteWriteLock,
   withReadOnlySqliteSnapshot,
 } from './sqliteDb.js';
+import {
+  getPunchLogsDb,
+  savePunchLogsDb,
+  _createPunchLogsBackupUnlocked,
+  withPunchLogsWriteLock,
+  withReadOnlyPunchLogsSnapshot,
+} from './punchLogsDb.js';
 import type {
   Employee,
   ForceAttendanceRecord,
@@ -148,7 +155,7 @@ export async function syncHolidaysMasterTableWithLock(
   });
 }
 
-function loadSqliteAttendanceSnapshotData(db: any) {
+function loadSqliteAttendanceSnapshotData(db: any, punchDb?: any) {
   const { settingsObj, holidaysSyncedToTable, unifiedHolidays } = readConfigAndMasterHolidaysFromDb(db);
 
   const employees: Employee[] = [];
@@ -175,28 +182,39 @@ function loadSqliteAttendanceSnapshotData(db: any) {
   } catch {}
 
   const punches: RawPunch[] = [];
-  try {
-    const pRes = db.exec('SELECT id, employee_id, punch_datetime, device_id, source, data FROM attendance_punches');
-    if (pRes.length > 0) {
-      for (const r of pRes[0].values) {
-        let dataObj: any = {};
-        if (r[5]) {
-          try { dataObj = JSON.parse(String(r[5])); } catch {}
+  if (punchDb) {
+    try {
+      const pRes = punchDb.exec(
+        "SELECT id, employee_id, employee_no, punch_datetime, device_id, device_name, device_ip, verify_code, work_code, in_out_mode, direction, source, raw_data FROM punch_logs WHERE mapping_status = 'mapped' AND employee_id != ''"
+      );
+      if (pRes.length > 0) {
+        for (const r of pRes[0].values) {
+          let dataObj: any = {};
+          if (r[12]) {
+            try { dataObj = JSON.parse(String(r[12])); } catch {}
+          }
+          const dt = String(dataObj.punchDatetime || r[3] || '').trim().replace(' ', 'T');
+          const empId = String(dataObj.employeeId || r[1] || '').trim();
+          if (!empId || !dt) continue;
+          punches.push({
+            ...dataObj,
+            id: String(dataObj.id || r[0] || `${empId}_${dt}`),
+            employeeId: empId,
+            employeeNo: String(dataObj.employeeNo || r[2] || empId),
+            punchDatetime: dt,
+            deviceId: String(dataObj.deviceId ?? r[4] ?? ''),
+            deviceName: String(dataObj.deviceName ?? r[5] ?? ''),
+            deviceIP: String(dataObj.deviceIP ?? r[6] ?? ''),
+            verifyCode: Number(dataObj.verifyCode ?? r[7] ?? 0),
+            workCode: Number(dataObj.workCode ?? r[8] ?? 0),
+            inOutMode: Number(dataObj.inOutMode ?? r[9] ?? 0),
+            direction: (dataObj.direction || r[10] || 'AUTO') as any,
+            source: (dataObj.source || r[11] || 'ZKTeco') as any,
+          });
         }
-        const dt = String(dataObj.punchDatetime || r[2] || '').trim().replace(' ', 'T');
-        const empId = String(dataObj.employeeId || r[1] || '').trim();
-        if (!empId || !dt) continue;
-        punches.push({
-          ...dataObj,
-          id: String(dataObj.id || r[0] || `${empId}_${dt}`),
-          employeeId: empId,
-          punchDatetime: dt,
-          deviceId: String(dataObj.deviceId ?? r[3] ?? ''),
-          source: (dataObj.source || r[4] || 'ZKTeco') as any,
-        });
       }
-    }
-  } catch {}
+    } catch {}
+  }
 
   const shiftAssignments: ShiftAssignment[] = [];
   try {
@@ -261,9 +279,10 @@ function loadSqliteAttendanceSnapshotData(db: any) {
 export function validateIncomingPunchesAgainstDb(
   db: any,
   incomingPunches: RawPunch[],
-  options?: { policy?: HolidayPunchPolicy }
+  options?: { policy?: HolidayPunchPolicy },
+  punchDb?: any
 ) {
-  const snapshot = loadSqliteAttendanceSnapshotData(db);
+  const snapshot = loadSqliteAttendanceSnapshotData(db, punchDb);
   return validatePunchesAgainstHolidays({
     incomingPunches,
     existingPunches: snapshot.punches,
@@ -278,9 +297,10 @@ export function validateIncomingPunchesAgainstDb(
 
 export function validateForceAttendanceAgainstDb(
   db: any,
-  record: ForceAttendanceRecord
+  record: ForceAttendanceRecord,
+  punchDb?: any
 ) {
-  const snapshot = loadSqliteAttendanceSnapshotData(db);
+  const snapshot = loadSqliteAttendanceSnapshotData(db, punchDb);
   return validateForceAttendanceAgainstHolidays({
     record,
     holidays: snapshot.holidays,
@@ -290,46 +310,48 @@ export function validateForceAttendanceAgainstDb(
 }
 
 export async function generateSqliteHolidayValidationReport(): Promise<HolidayValidationReport> {
-  return withReadOnlySqliteSnapshot((db) => {
-    const snapshot = loadSqliteAttendanceSnapshotData(db);
+  return withReadOnlySqliteSnapshot((db) =>
+    withReadOnlyPunchLogsSnapshot((punchDb) => {
+      const snapshot = loadSqliteAttendanceSnapshotData(db, punchDb);
 
-    // Compute processed attendance across configured period + any holiday dates so status correctness is audited
-    const holidayDates = snapshot.holidays.map(h => h.date).sort();
-    const minHoliday = holidayDates[0];
-    const maxHoliday = holidayDates[holidayDates.length - 1];
+      // Compute processed attendance across configured period + any holiday dates so status correctness is audited
+      const holidayDates = snapshot.holidays.map(h => h.date).sort();
+      const minHoliday = holidayDates[0];
+      const maxHoliday = holidayDates[holidayDates.length - 1];
 
-    const effectiveStart =
-      snapshot.settings.calculationStartDate && minHoliday
-        ? (snapshot.settings.calculationStartDate < minHoliday ? snapshot.settings.calculationStartDate : minHoliday)
-        : (snapshot.settings.calculationStartDate || minHoliday);
+      const effectiveStart =
+        snapshot.settings.calculationStartDate && minHoliday
+          ? (snapshot.settings.calculationStartDate < minHoliday ? snapshot.settings.calculationStartDate : minHoliday)
+          : (snapshot.settings.calculationStartDate || minHoliday);
 
-    const effectiveEnd =
-      snapshot.settings.calculationEndDate && maxHoliday
-        ? (snapshot.settings.calculationEndDate > maxHoliday ? snapshot.settings.calculationEndDate : maxHoliday)
-        : (snapshot.settings.calculationEndDate || maxHoliday);
+      const effectiveEnd =
+        snapshot.settings.calculationEndDate && maxHoliday
+          ? (snapshot.settings.calculationEndDate > maxHoliday ? snapshot.settings.calculationEndDate : maxHoliday)
+          : (snapshot.settings.calculationEndDate || maxHoliday);
 
-    const auditSettings: Settings = {
-      ...snapshot.settings,
-      calculationStartDate: effectiveStart,
-      calculationEndDate: effectiveEnd,
-    };
+      const auditSettings: Settings = {
+        ...snapshot.settings,
+        calculationStartDate: effectiveStart,
+        calculationEndDate: effectiveEnd,
+      };
 
-    const processedAttendance =
-      snapshot.holidays.length > 0 && snapshot.employees.length > 0
-        ? processPunches(snapshot.punches, snapshot.employees, auditSettings, snapshot.shiftAssignments)
-        : [];
+      const processedAttendance =
+        snapshot.holidays.length > 0 && snapshot.employees.length > 0
+          ? processPunches(snapshot.punches, snapshot.employees, auditSettings, snapshot.shiftAssignments)
+          : [];
 
-    return auditAttendanceAgainstHolidays({
-      punches: snapshot.punches,
-      employees: snapshot.employees,
-      holidays: snapshot.holidays,
-      settings: snapshot.settings,
-      shiftAssignments: snapshot.shiftAssignments,
-      processedAttendance,
-      forceAttendanceRecords: snapshot.forceAttendanceRecords,
-      holidaysSyncedToTable: snapshot.holidaysSyncedToTable,
-    });
-  });
+      return auditAttendanceAgainstHolidays({
+        punches: snapshot.punches,
+        employees: snapshot.employees,
+        holidays: snapshot.holidays,
+        settings: snapshot.settings,
+        shiftAssignments: snapshot.shiftAssignments,
+        processedAttendance,
+        forceAttendanceRecords: snapshot.forceAttendanceRecords,
+        holidaysSyncedToTable: snapshot.holidaysSyncedToTable,
+      });
+    })
+  );
 }
 
 export async function reconcileHolidaysAndPreventOverlapsInSqlite(options?: {
@@ -342,91 +364,101 @@ export async function reconcileHolidaysAndPreventOverlapsInSqlite(options?: {
   conflictingForceAttendanceRemoved: number;
   report: HolidayValidationReport;
 }> {
-  const reconResult = await withSqliteWriteLock(async () => {
-    try {
-      createDatabaseBackup('before_holiday_overlap_reconcile');
-    } catch {}
+  const reconResult = await withSqliteWriteLock(() =>
+    withPunchLogsWriteLock(async () => {
+      try {
+        createDatabaseBackup('before_holiday_overlap_reconcile');
+      } catch {}
+      try {
+        _createPunchLogsBackupUnlocked('before_holiday_overlap_reconcile');
+      } catch {}
 
-    const db = await getSqliteDb();
-    try { db.run('ROLLBACK'); } catch {}
-    db.run('BEGIN TRANSACTION');
+      const db = await getSqliteDb();
+      const punchDb = await getPunchLogsDb();
+      try { db.run('ROLLBACK'); } catch {}
+      try { punchDb.run('ROLLBACK'); } catch {}
+      db.run('BEGIN TRANSACTION');
+      punchDb.run('BEGIN TRANSACTION');
 
-    const syncRes = syncHolidaysMasterTableInDb(db);
-    const snapshot = loadSqliteAttendanceSnapshotData(db);
+      const syncRes = syncHolidaysMasterTableInDb(db);
+      const snapshot = loadSqliteAttendanceSnapshotData(db, punchDb);
 
-    const auditBefore = auditAttendanceAgainstHolidays({
-      punches: snapshot.punches,
-      employees: snapshot.employees,
-      holidays: syncRes.holidays,
-      settings: snapshot.settings,
-      shiftAssignments: snapshot.shiftAssignments,
-      forceAttendanceRecords: snapshot.forceAttendanceRecords,
-      holidaysSyncedToTable: syncRes.syncedCount,
-    });
+      const auditBefore = auditAttendanceAgainstHolidays({
+        punches: snapshot.punches,
+        employees: snapshot.employees,
+        holidays: syncRes.holidays,
+        settings: snapshot.settings,
+        shiftAssignments: snapshot.shiftAssignments,
+        forceAttendanceRecords: snapshot.forceAttendanceRecords,
+        holidaysSyncedToTable: syncRes.syncedCount,
+      });
 
-    let redundantPunchesRemoved = 0;
-    if (auditBefore.redundantPunchIdsToClean.length > 0) {
-      const delStmt = db.prepare('DELETE FROM attendance_punches WHERE id = ?');
-      for (const punchId of auditBefore.redundantPunchIdsToClean) {
-        delStmt.run([punchId]);
-        redundantPunchesRemoved++;
-      }
-      delStmt.free();
-    }
-
-    let conflictingForceAttendanceRemoved = 0;
-    if (options?.removeConflictingForceAttendance !== false) {
-      const holidaySet = new Set(syncRes.holidays.map(h => h.date));
-      const lockedSet = new Set(
-        syncRes.holidays
-          .filter(h => h.preventPunches || snapshot.settings.holidayPunchPolicy === 'block_all')
-          .map(h => h.date)
-      );
-      const delFaStmt = db.prepare('DELETE FROM force_attendance WHERE id = ?');
-      for (const fa of snapshot.forceAttendanceRecords) {
-        const dKey = String(fa.date || '').slice(0, 10);
-        if (!holidaySet.has(dKey)) continue;
-        const status = String(fa.status || '').trim();
-        if (lockedSet.has(dKey) && status !== 'Public Holiday' && status !== 'Holiday') {
-          delFaStmt.run([fa.id]);
-          conflictingForceAttendanceRemoved++;
+      let redundantPunchesRemoved = 0;
+      if (auditBefore.redundantPunchIdsToClean.length > 0) {
+        const delStmt = punchDb.prepare('DELETE FROM punch_logs WHERE id = ?');
+        for (const punchId of auditBefore.redundantPunchIdsToClean) {
+          delStmt.run([punchId]);
+          redundantPunchesRemoved += punchDb.getRowsModified();
         }
+        delStmt.free();
       }
-      delFaStmt.free();
-    }
 
-    // Write reconciliation entry to audit_logs
-    const now = new Date().toISOString();
-    const auditId = `audit_hol_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-    const auditPayload = {
-      id: auditId,
-      employeeId: 'SYSTEM',
-      employeeName: 'Public Holiday Validation Service',
-      date: now.slice(0, 10),
-      field: 'Holiday Validation & Overlap Cleanup',
-      oldValue: `${auditBefore.overlapConflictsCount} holiday conflicts`,
-      newValue: `${redundantPunchesRemoved} redundant punches removed, ${syncRes.syncedCount} holidays synced`,
-      changedBy: options?.reconcileByUser || 'System Admin',
-      timestamp: now,
-      changedAt: now,
-      action: 'UPDATE',
-      remarks: 'Cross-referenced punch logs with Public Holiday master database and pruned overlapping holiday punches.',
-    };
-    const auditStmt = db.prepare(
-      'INSERT INTO audit_logs (id, employee_id, date, data, created_at) VALUES (?, ?, ?, ?, ?)'
-    );
-    auditStmt.run([auditId, 'SYSTEM', now.slice(0, 10), JSON.stringify(auditPayload), now]);
-    auditStmt.free();
+      let conflictingForceAttendanceRemoved = 0;
+      if (options?.removeConflictingForceAttendance !== false) {
+        const holidaySet = new Set(syncRes.holidays.map(h => h.date));
+        const lockedSet = new Set(
+          syncRes.holidays
+            .filter(h => h.preventPunches || snapshot.settings.holidayPunchPolicy === 'block_all')
+            .map(h => h.date)
+        );
+        const delFaStmt = db.prepare('DELETE FROM force_attendance WHERE id = ?');
+        for (const fa of snapshot.forceAttendanceRecords) {
+          const dKey = String(fa.date || '').slice(0, 10);
+          if (!holidaySet.has(dKey)) continue;
+          const status = String(fa.status || '').trim();
+          if (lockedSet.has(dKey) && status !== 'Public Holiday' && status !== 'Holiday') {
+            delFaStmt.run([fa.id]);
+            conflictingForceAttendanceRemoved++;
+          }
+        }
+        delFaStmt.free();
+      }
 
-    db.run('COMMIT');
-    saveSqliteDb();
+      // Write reconciliation entry to audit_logs
+      const now = new Date().toISOString();
+      const auditId = `audit_hol_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+      const auditPayload = {
+        id: auditId,
+        employeeId: 'SYSTEM',
+        employeeName: 'Public Holiday Validation Service',
+        date: now.slice(0, 10),
+        field: 'Holiday Validation & Overlap Cleanup',
+        oldValue: `${auditBefore.overlapConflictsCount} holiday conflicts`,
+        newValue: `${redundantPunchesRemoved} redundant punches removed from PunchLogs.db, ${syncRes.syncedCount} holidays synced`,
+        changedBy: options?.reconcileByUser || 'System Admin',
+        timestamp: now,
+        changedAt: now,
+        action: 'UPDATE',
+        remarks: 'Cross-referenced punch logs in PunchLogs.db with Public Holiday master database and pruned overlapping holiday punches.',
+      };
+      const auditStmt = db.prepare(
+        'INSERT INTO audit_logs (id, employee_id, date, data, created_at) VALUES (?, ?, ?, ?, ?)'
+      );
+      auditStmt.run([auditId, 'SYSTEM', now.slice(0, 10), JSON.stringify(auditPayload), now]);
+      auditStmt.free();
 
-    return {
-      holidaysSynced: syncRes.syncedCount,
-      redundantPunchesRemoved,
-      conflictingForceAttendanceRemoved,
-    };
-  });
+      punchDb.run('COMMIT');
+      db.run('COMMIT');
+      savePunchLogsDb();
+      saveSqliteDb();
+
+      return {
+        holidaysSynced: syncRes.syncedCount,
+        redundantPunchesRemoved,
+        conflictingForceAttendanceRemoved,
+      };
+    })
+  );
 
   const report = await generateSqliteHolidayValidationReport();
   return {

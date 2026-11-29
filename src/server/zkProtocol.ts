@@ -10,6 +10,9 @@ export interface ZkRawPunch {
   verifyMode?: number;
   inOutMode?: number;
   workCode?: number;
+  employeeName?: string;
+  department?: string;
+  rawFields?: Record<string, any>;
 }
 
 export interface ZkDeviceUser {
@@ -177,10 +180,11 @@ function parseAttendancePayload(payload: Buffer): ZkRawPunch[] {
       const verifyMode = rec[26];
       const timeInt = rec.readUInt32LE(27);
       const inOutMode = rec[31];
+      const workCode = rec.readUInt32LE(32) & 0x00ffffff;
       if (!userId || !timeInt) continue;
       const dt = decodeZkTimestamp(timeInt);
       if (/^20\d{2}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}$/.test(dt)) {
-        punches.push({ deviceUserId: userId, punchDateTime: dt, verifyMode, inOutMode });
+        punches.push({ deviceUserId: userId, punchDateTime: dt, verifyMode, inOutMode, workCode });
       }
     }
     return punches;
@@ -729,6 +733,7 @@ function parseSoapAttlogXml(xml: string): ZkRawPunch[] {
     const dtRaw = block.match(/<DateTime>(.*?)<\/DateTime>/i)?.[1]?.trim() || '';
     const verified = block.match(/<Verified>(.*?)<\/Verified>/i)?.[1]?.trim();
     const status = block.match(/<Status>(.*?)<\/Status>/i)?.[1]?.trim();
+    const workCodeRaw = block.match(/<WorkCode>(.*?)<\/WorkCode>/i)?.[1]?.trim();
     if (!pin || !dtRaw) continue;
     const m = dtRaw.match(/^(\d{4})[-/](\d{1,2})[-/](\d{1,2})[ T](\d{1,2}):(\d{2})(?::(\d{2}))?/);
     if (!m) continue;
@@ -737,7 +742,8 @@ function parseSoapAttlogXml(xml: string): ZkRawPunch[] {
       deviceUserId: pin,
       punchDateTime: dt,
       verifyMode: verified ? Number(verified) : undefined,
-      inOutMode: status ? Number(status) : undefined
+      inOutMode: status ? Number(status) : undefined,
+      workCode: workCodeRaw ? Number(workCodeRaw) || 0 : undefined
     });
   }
   return punches;

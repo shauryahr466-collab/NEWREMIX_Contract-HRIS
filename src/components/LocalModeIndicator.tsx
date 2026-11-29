@@ -37,7 +37,7 @@ export function LocalModeIndicator() {
     setIsBackingUp(true);
     try {
       const res = await triggerLocalBackup();
-      toast.success(res.message || 'SQLite backup saved successfully.');
+      toast.success(res.message || 'Single SQLite backup updated successfully.');
       await loadStatus();
     } catch (e: any) {
       toast.error(e.message || 'Backup failed');

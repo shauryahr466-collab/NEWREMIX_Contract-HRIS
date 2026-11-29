@@ -20,6 +20,15 @@ import {
   recordSystemError
 } from './sqliteDb.js';
 import {
+  getPunchLogsDb,
+  savePunchLogsDb,
+  getPunchLogsDbPath,
+  _createPunchLogsBackupUnlocked,
+  withPunchLogsWriteLock,
+  withReadOnlyPunchLogsSnapshot,
+  getPunchLogsHealthMeta
+} from './punchLogsDb.js';
+import {
   syncHolidaysMasterTableInDb,
   validateIncomingPunchesAgainstDb,
   validateForceAttendanceAgainstDb,
@@ -39,11 +48,17 @@ import type { ModuleKey, SystemUser } from '../types.js';
 
 export const localRouter = express.Router();
 
+const PUNCH_DB_TABLES = new Set([
+  'punches',
+  'zk_sync_logs',
+  'zk_unmapped_punches'
+]);
+
 const SQL_TABLE_MAP: Record<string, string> = {
   settings: 'settings',
   users: 'users',
   employees: 'employees',
-  punches: 'attendance_punches',
+  punches: 'punch_logs',
   holidays: 'holidays',
   documents: 'documents',
   shift_assignments: 'shift_assignments',
@@ -498,32 +513,34 @@ localRouter.get('/status', async (req, res) => {
     const isSuper = isSuperAdminUser(authUser);
     const root = getSanitizedRootFolder();
 
-    const { empCount, punchCount, docCount } = await withReadOnlySqliteSnapshot((db) => {
-      let eCount = 0;
-      let pCount = 0;
-      let dCount = 0;
+    const { empCount, punchCount, docCount } = await withReadOnlySqliteSnapshot((db) =>
+      withReadOnlyPunchLogsSnapshot((punchDb) => {
+        let eCount = 0;
+        let pCount = 0;
+        let dCount = 0;
 
-      try {
-        const empRes = db.exec('SELECT COUNT(*) as cnt FROM employees');
-        if (empRes.length > 0 && empRes[0].values.length > 0) {
-          eCount = Number(empRes[0].values[0][0]);
-        }
-      } catch {}
-      try {
-        const punchRes = db.exec('SELECT COUNT(*) as cnt FROM attendance_punches');
-        if (punchRes.length > 0 && punchRes[0].values.length > 0) {
-          pCount = Number(punchRes[0].values[0][0]);
-        }
-      } catch {}
-      try {
-        const docRes = db.exec('SELECT COUNT(*) as cnt FROM documents');
-        if (docRes.length > 0 && docRes[0].values.length > 0) {
-          dCount = Number(docRes[0].values[0][0]);
-        }
-      } catch {}
+        try {
+          const empRes = db.exec('SELECT COUNT(*) as cnt FROM employees');
+          if (empRes.length > 0 && empRes[0].values.length > 0) {
+            eCount = Number(empRes[0].values[0][0]);
+          }
+        } catch {}
+        try {
+          const punchRes = punchDb.exec('SELECT COUNT(*) as cnt FROM punch_logs');
+          if (punchRes.length > 0 && punchRes[0].values.length > 0) {
+            pCount = Number(punchRes[0].values[0][0]);
+          }
+        } catch {}
+        try {
+          const docRes = db.exec('SELECT COUNT(*) as cnt FROM documents');
+          if (docRes.length > 0 && docRes[0].values.length > 0) {
+            dCount = Number(docRes[0].values[0][0]);
+          }
+        } catch {}
 
-      return { empCount: eCount, punchCount: pCount, docCount: dCount };
-    });
+        return { empCount: eCount, punchCount: pCount, docCount: dCount };
+      })
+    );
 
     const backupsDir = fs.existsSync(path.join(root, 'Backups'))
       ? path.join(root, 'Backups')
@@ -543,6 +560,7 @@ localRouter.get('/status', async (req, res) => {
       internetRequired: false,
       rootFolder: isSuper ? root : 'Protected Local Storage',
       dbPath: isSuper ? getSqliteDbPath() : 'Database.db',
+      punchDbPath: isSuper ? getPunchLogsDbPath() : 'PunchLogs.db',
       stats: {
         employees: empCount,
         punches: punchCount,
@@ -569,19 +587,27 @@ localRouter.post('/config/root', (req, res) => {
   res.json({ success: true, rootFolder: getSanitizedRootFolder() });
 });
 
-function readTableFromDb(db: any, table: string): any[] {
+function readTableFromDb(db: any, punchDb: any, table: string): any[] {
   const sqlTable = SQL_TABLE_MAP[table];
   if (!sqlTable) return [];
 
+  const targetDb = PUNCH_DB_TABLES.has(table) ? punchDb : db;
   let result: ReturnType<typeof db.exec> = [];
   try {
-    result = db.exec(`SELECT * FROM ${sqlTable}`);
+    if (sqlTable === 'punch_logs') {
+      result = targetDb.exec("SELECT * FROM punch_logs WHERE mapping_status = 'mapped' AND employee_id != ''");
+    } else if (sqlTable === 'zk_sync_logs' || sqlTable === 'zk_unmapped_punches') {
+      result = targetDb.exec(`SELECT * FROM ${sqlTable} ORDER BY created_at DESC`);
+    } else {
+      result = targetDb.exec(`SELECT * FROM ${sqlTable}`);
+    }
   } catch {
     return [];
   }
 
   const columns = result.length > 0 ? result[0].columns : [];
   const dataIdx = columns.indexOf('data');
+  const rawDataIdx = columns.indexOf('raw_data');
 
   const baseRows: any[] = result.length > 0
     ? result[0].values.map((valArr: any[]) => {
@@ -591,24 +617,42 @@ function readTableFromDb(db: any, table: string): any[] {
         });
 
         let parsedData: Record<string, any> | null = null;
-        if (dataIdx !== -1 && valArr[dataIdx]) {
+        const jsonIdx = dataIdx !== -1 ? dataIdx : rawDataIdx;
+        if (jsonIdx !== -1 && valArr[jsonIdx]) {
           try {
-            parsedData = JSON.parse(valArr[dataIdx] as string);
+            parsedData = JSON.parse(valArr[jsonIdx] as string);
           } catch {
             parsedData = null;
           }
         }
 
-        if (sqlTable === 'attendance_punches') {
+        if (sqlTable === 'punch_logs') {
           const rawDt = String(parsedData?.punchDatetime || colObj.punch_datetime || '').trim().replace(' ', 'T');
-          const empId = String(parsedData?.employeeId || colObj.employee_id || '').trim();
+          const empId = String(colObj.employee_id || parsedData?.employeeId || '').trim();
+          const empNo = String(colObj.employee_no || parsedData?.employeeNo || parsedData?.deviceUserId || empId).trim();
+          const empName = String(colObj.employee_name || parsedData?.employeeName || '').trim();
+          const dept = String(colObj.department || parsedData?.department || '').trim();
+          const verifyCode = Number(colObj.verify_code ?? parsedData?.verifyCode ?? parsedData?.verifyMode ?? 0) || 0;
+          const workCode = Number(colObj.work_code ?? parsedData?.workCode ?? 0) || 0;
+          const inOutMode = Number(colObj.in_out_mode ?? parsedData?.inOutMode ?? 0) || 0;
+          const direction = String(colObj.direction || parsedData?.direction || 'AUTO');
           return {
             ...(parsedData || {}),
-            id: String(parsedData?.id || colObj.id || `${empId}_${rawDt}`),
+            id: String(colObj.id || parsedData?.id || `${empId}_${rawDt}`),
             employeeId: empId,
+            employeeNo: empNo,
+            ...(empName ? { employeeName: empName } : {}),
+            ...(dept ? { department: dept } : {}),
             punchDatetime: rawDt,
-            deviceId: String(parsedData?.deviceId ?? colObj.device_id ?? ''),
-            source: String(parsedData?.source || colObj.source || 'ZKTeco')
+            deviceId: String(colObj.device_id ?? parsedData?.deviceId ?? ''),
+            deviceName: String(colObj.device_name || parsedData?.deviceName || ''),
+            deviceIP: String(colObj.device_ip || parsedData?.deviceIP || ''),
+            verifyMode: verifyCode,
+            verifyCode,
+            workCode,
+            inOutMode,
+            direction,
+            source: String(colObj.source || parsedData?.source || 'ZKTeco')
           };
         }
 
@@ -699,14 +743,14 @@ function readTableFromDb(db: any, table: string): any[] {
       const unassignedUsersSet = new Set<string>();
       let totalLogsAll = 0;
 
-      const devPunchRes = db.exec(
-        'SELECT device_id, employee_id FROM attendance_punches'
+      const devPunchRes = punchDb.exec(
+        'SELECT device_id, employee_id, employee_no FROM punch_logs'
       );
       if (devPunchRes.length > 0) {
         const usersPerDev = new Map<string, Set<string>>();
         for (const r of devPunchRes[0].values) {
           const dId = String(r[0] || '').trim();
-          const eId = String(r[1] || '').trim();
+          const eId = String(r[1] || r[2] || '').trim();
           totalLogsAll += 1;
           if (dId) {
             const entry = statsByDev.get(dId) || { logs: 0, users: 0 };
@@ -787,23 +831,25 @@ const BOOTSTRAP_TABLES = [
 localRouter.get('/bootstrap', async (req, res) => {
   try {
     const authUser = getAuthUser(req);
-    const payload = await withReadOnlySqliteSnapshot((db) => {
-      const allowedEmpIds = buildScopedEmployeeIdSet(db, authUser);
-      const tables: Record<string, any[]> = {};
-      for (const tbl of BOOTSTRAP_TABLES) {
-        if (!canReadTable(authUser, tbl)) {
-          tables[tbl] = [];
-          continue;
+    const payload = await withReadOnlySqliteSnapshot((db) =>
+      withReadOnlyPunchLogsSnapshot((punchDb) => {
+        const allowedEmpIds = buildScopedEmployeeIdSet(db, authUser);
+        const tables: Record<string, any[]> = {};
+        for (const tbl of BOOTSTRAP_TABLES) {
+          if (!canReadTable(authUser, tbl)) {
+            tables[tbl] = [];
+            continue;
+          }
+          const raw = readTableFromDb(db, punchDb, tbl);
+          tables[tbl] = filterTableRowsForUser(tbl, raw, allowedEmpIds, authUser);
         }
-        const raw = readTableFromDb(db, tbl);
-        tables[tbl] = filterTableRowsForUser(tbl, raw, allowedEmpIds, authUser);
-      }
-      return {
-        success: true,
-        timestamp: new Date().toISOString(),
-        tables
-      };
-    });
+        return {
+          success: true,
+          timestamp: new Date().toISOString(),
+          tables
+        };
+      })
+    );
     res.json(payload);
   } catch (error: any) {
     recordSystemError('bootstrap', error);
@@ -814,45 +860,47 @@ localRouter.get('/bootstrap', async (req, res) => {
 // 3b. Lightweight poll digest (~350 bytes) to detect external/peer updates without loading full tables
 localRouter.get('/poll-digest', async (_req, res) => {
   try {
-    const digest = await withReadOnlySqliteSnapshot((db) => {
-      const countOf = (sql: string) => {
-        try {
-          const r = db.exec(sql);
-          return r.length > 0 && r[0].values.length > 0 ? Number(r[0].values[0][0] || 0) : 0;
-        } catch {
-          return 0;
-        }
-      };
-      const maxOf = (sql: string) => {
-        try {
-          const r = db.exec(sql);
-          return r.length > 0 && r[0].values.length > 0 && r[0].values[0][0] ? String(r[0].values[0][0]) : '';
-        } catch {
-          return '';
-        }
-      };
+    const digest = await withReadOnlySqliteSnapshot((db) =>
+      withReadOnlyPunchLogsSnapshot((punchDb) => {
+        const countOf = (targetDb: any, sql: string) => {
+          try {
+            const r = targetDb.exec(sql);
+            return r.length > 0 && r[0].values.length > 0 ? Number(r[0].values[0][0] || 0) : 0;
+          } catch {
+            return 0;
+          }
+        };
+        const maxOf = (targetDb: any, sql: string) => {
+          try {
+            const r = targetDb.exec(sql);
+            return r.length > 0 && r[0].values.length > 0 && r[0].values[0][0] ? String(r[0].values[0][0]) : '';
+          } catch {
+            return '';
+          }
+        };
 
-      return {
-        punchCount: countOf('SELECT COUNT(*) FROM attendance_punches'),
-        latestPunch: maxOf('SELECT MAX(punch_datetime) FROM attendance_punches'),
-        employeeCount: countOf('SELECT COUNT(*) FROM employees'),
-        latestEmployeeUpdate: maxOf('SELECT MAX(updated_at) FROM employees'),
-        overtimeCount: countOf('SELECT COUNT(*) FROM overtime'),
-        sblCount: countOf('SELECT COUNT(*) FROM sbl'),
-        forceAttendanceCount: countOf('SELECT COUNT(*) FROM force_attendance'),
-        payrollRunCount: countOf('SELECT COUNT(*) FROM payroll_runs'),
-        holidayCount: countOf('SELECT COUNT(*) FROM holidays'),
-        auditLogCount: countOf('SELECT COUNT(*) FROM audit_logs'),
-        latestAuditLog: maxOf('SELECT MAX(created_at) FROM audit_logs'),
-        latestSettingsUpdate: maxOf('SELECT MAX(updated_at) FROM settings'),
-        deviceCount: countOf('SELECT COUNT(*) FROM zk_devices'),
-        syncLogCount: countOf('SELECT COUNT(*) FROM zk_sync_logs'),
-        unmappedCount: countOf('SELECT COUNT(*) FROM zk_unmapped_punches'),
-        latestSync: maxOf('SELECT MAX(updated_at) FROM zk_devices'),
-        connectedClients: getConnectedClientsSummary().count,
-        readOnlyCollector: zkPollingState.readOnlyMode
-      };
-    });
+        return {
+          punchCount: countOf(punchDb, 'SELECT COUNT(*) FROM punch_logs'),
+          latestPunch: maxOf(punchDb, 'SELECT MAX(punch_datetime) FROM punch_logs'),
+          employeeCount: countOf(db, 'SELECT COUNT(*) FROM employees'),
+          latestEmployeeUpdate: maxOf(db, 'SELECT MAX(updated_at) FROM employees'),
+          overtimeCount: countOf(db, 'SELECT COUNT(*) FROM overtime'),
+          sblCount: countOf(db, 'SELECT COUNT(*) FROM sbl'),
+          forceAttendanceCount: countOf(db, 'SELECT COUNT(*) FROM force_attendance'),
+          payrollRunCount: countOf(db, 'SELECT COUNT(*) FROM payroll_runs'),
+          holidayCount: countOf(db, 'SELECT COUNT(*) FROM holidays'),
+          auditLogCount: countOf(db, 'SELECT COUNT(*) FROM audit_logs'),
+          latestAuditLog: maxOf(db, 'SELECT MAX(created_at) FROM audit_logs'),
+          latestSettingsUpdate: maxOf(db, 'SELECT MAX(updated_at) FROM settings'),
+          deviceCount: countOf(db, 'SELECT COUNT(*) FROM zk_devices'),
+          syncLogCount: countOf(punchDb, 'SELECT COUNT(*) FROM zk_sync_logs'),
+          unmappedCount: countOf(punchDb, 'SELECT COUNT(*) FROM zk_unmapped_punches'),
+          latestSync: maxOf(db, 'SELECT MAX(updated_at) FROM zk_devices'),
+          connectedClients: getConnectedClientsSummary().count,
+          readOnlyCollector: zkPollingState.readOnlyMode
+        };
+      })
+    );
     res.json(digest);
   } catch (error: any) {
     res.status(500).json({ error: error.message });
@@ -883,11 +931,13 @@ localRouter.get('/data/:table', async (req, res) => {
     const limitRaw = req.query.limit !== undefined ? Number(req.query.limit) : NaN;
     const paginated = req.query.paginated === 'true' || req.query.paginated === '1';
 
-    const scopedRows = await withReadOnlySqliteSnapshot((db) => {
-      const allowedEmpIds = buildScopedEmployeeIdSet(db, authUser);
-      const raw = readTableFromDb(db, table);
-      return filterTableRowsForUser(table, raw, allowedEmpIds, authUser);
-    });
+    const scopedRows = await withReadOnlySqliteSnapshot((db) =>
+      withReadOnlyPunchLogsSnapshot((punchDb) => {
+        const allowedEmpIds = buildScopedEmployeeIdSet(db, authUser);
+        const raw = readTableFromDb(db, punchDb, table);
+        return filterTableRowsForUser(table, raw, allowedEmpIds, authUser);
+      })
+    );
 
     let filtered = scopedRows;
     if (searchQ || statusQ || deptQ) {
@@ -969,9 +1019,14 @@ localRouter.post('/data/:table', async (req, res) => {
     }
   }
 
-  return withSqliteWriteLock(async () => {
+  const isPunchDbTable = PUNCH_DB_TABLES.has(table);
+  const needsPunchDb = isPunchDbTable || sqlTable === 'force_attendance';
+
+  const runWrite = async () => {
     try {
       const db = await getSqliteDb();
+      const punchDb = needsPunchDb ? await getPunchLogsDb() : null;
+      const targetDb = isPunchDbTable ? punchDb! : db;
       const now = new Date().toISOString();
       const actorEmail = authUser?.email || 'System';
       const canSalary = canViewSalaryForUser(authUser);
@@ -1023,7 +1078,8 @@ localRouter.post('/data/:table', async (req, res) => {
         } catch {}
       }
 
-      const selectExistingStmt = db.prepare(`SELECT data FROM ${sqlTable} WHERE id = ?`);
+      const dataColumn = sqlTable === 'punch_logs' ? 'raw_data AS data' : 'data';
+      const selectExistingStmt = targetDb.prepare(`SELECT ${dataColumn} FROM ${sqlTable} WHERE id = ?`);
       try {
         for (const rawItem of rawItems) {
           if (!rawItem || typeof rawItem !== 'object') continue;
@@ -1247,8 +1303,13 @@ localRouter.post('/data/:table', async (req, res) => {
         try { selectExistingStmt.free(); } catch {}
       }
 
-      try { db.run('ROLLBACK'); } catch(e) {}
-      db.run('BEGIN TRANSACTION');
+      if (isPunchDbTable) {
+        try { punchDb!.run('ROLLBACK'); } catch {}
+        punchDb!.run('BEGIN TRANSACTION');
+      } else {
+        try { db.run('ROLLBACK'); } catch {}
+        db.run('BEGIN TRANSACTION');
+      }
 
     let holidayValidationMeta: {
       acceptedCount?: number;
@@ -1286,8 +1347,8 @@ localRouter.post('/data/:table', async (req, res) => {
         ]);
       }
       stmt.free();
-    } else if (sqlTable === 'attendance_punches') {
-      const validationRes = validateIncomingPunchesAgainstDb(db, items);
+    } else if (sqlTable === 'punch_logs') {
+      const validationRes = validateIncomingPunchesAgainstDb(db, items, undefined, punchDb!);
       const validItems = validationRes.acceptedPunches;
       itemsToVerify = validItems;
       holidayValidationMeta = {
@@ -1295,24 +1356,36 @@ localRouter.post('/data/:table', async (req, res) => {
         rejectedOverlapsCount: validationRes.rejectedOverlaps.length,
         conflicts: validationRes.conflicts,
       };
-      const stmt = db.prepare(`
-        INSERT INTO attendance_punches (id, employee_id, punch_datetime, device_id, source, data, created_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET
-          employee_id=excluded.employee_id,
-          punch_datetime=excluded.punch_datetime,
-          device_id=excluded.device_id,
-          source=excluded.source,
-          data=excluded.data
+      const stmt = punchDb!.prepare(`
+        INSERT OR IGNORE INTO punch_logs (
+          id, device_id, device_name, device_ip, employee_no, employee_id,
+          employee_name, department, punch_datetime, verify_code, work_code,
+          in_out_mode, direction, source, mapping_status, raw_data, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'mapped', ?, ?)
       `);
       for (const item of validItems) {
         if (!item.id) continue;
+        const empNo = String(item.employeeNo || item.deviceUserId || item.employeeId || '').trim();
+        const empId = String(item.employeeId || empNo).trim();
+        const dt = String(item.punchDatetime || now).trim().replace(' ', 'T');
+        const verifyCode = Number(item.verifyCode ?? item.verifyMode ?? 0) || 0;
+        const workCode = Number(item.workCode ?? 0) || 0;
+        const inOutMode = Number(item.inOutMode ?? 0) || 0;
         stmt.run([
           item.id,
-          item.employeeId || '',
-          item.punchDatetime || now,
-          item.deviceId || '',
-          item.source || 'Manual',
+          String(item.deviceId || ''),
+          String(item.deviceName || ''),
+          String(item.deviceIP || ''),
+          empNo,
+          empId,
+          String(item.employeeName || ''),
+          String(item.department || ''),
+          dt,
+          verifyCode,
+          workCode,
+          inOutMode,
+          String(item.direction || 'AUTO'),
+          String(item.source || 'Manual'),
           JSON.stringify(item),
           now
         ]);
@@ -1609,7 +1682,7 @@ localRouter.post('/data/:table', async (req, res) => {
       const blockedForceConflicts: any[] = [];
       for (const item of items) {
         if (!item.id) continue;
-        const faCheck = validateForceAttendanceAgainstDb(db, item);
+        const faCheck = validateForceAttendanceAgainstDb(db, item, punchDb!);
         if (!faCheck.allowed) {
           blockedForceConflicts.push({
             employeeId: item.employeeId,
@@ -1687,17 +1760,46 @@ localRouter.post('/data/:table', async (req, res) => {
       }
       stmt.free();
     } else if (sqlTable === 'zk_sync_logs') {
-      const stmt = db.prepare(`
-        INSERT INTO zk_sync_logs (id, data, created_at)
-        VALUES (?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET data=excluded.data
+      const stmt = punchDb!.prepare(`
+        INSERT INTO zk_sync_logs (
+          id, device_id, device_name, device_ip, status, records_read,
+          new_records, duplicates, failed_records, total_in_database, data, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET data=excluded.data, status=excluded.status
       `);
       for (const item of items) {
         const id = item.id || `sync_${Date.now()}_${Math.random().toString(36).substr(2, 5)}`;
         stmt.run([
           id,
+          String(item.deviceId || ''),
+          String(item.deviceName || ''),
+          String(item.deviceIP || ''),
+          String(item.status || 'Successful'),
+          Number(item.recordsRead || 0),
+          Number(item.newRecords || 0),
+          Number(item.duplicates || 0),
+          Number(item.failedRecords || item.errors || 0),
+          Number(item.totalInDatabase || 0),
           JSON.stringify(item),
           item.timestamp || now
+        ]);
+      }
+      stmt.free();
+    } else if (sqlTable === 'zk_unmapped_punches') {
+      const stmt = punchDb!.prepare(`
+        INSERT INTO zk_unmapped_punches (id, device_id, device_user_id, punch_datetime, data, created_at)
+        VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET data=excluded.data
+      `);
+      for (const item of items) {
+        const id = item.id || `unm_${Date.now()}_${Math.random().toString(36).substr(2, 5)}`;
+        stmt.run([
+          id,
+          String(item.deviceId || ''),
+          String(item.deviceUserId || ''),
+          String(item.punchDateTime || ''),
+          JSON.stringify(item),
+          item.syncTime || now
         ]);
       }
       stmt.free();
@@ -1714,7 +1816,7 @@ localRouter.post('/data/:table', async (req, res) => {
       stmt.free();
     }
 
-    if (pendingApprovalAudits.length > 0) {
+    if (pendingApprovalAudits.length > 0 && !isPunchDbTable) {
       const audStmt = db.prepare(`
         INSERT INTO approval_audits (
           id, module, record_id, employee_id, employee_name, target_date,
@@ -1746,8 +1848,13 @@ localRouter.post('/data/:table', async (req, res) => {
       audStmt.free();
     }
 
-    db.run('COMMIT');
-    saveSqliteDb();
+    if (isPunchDbTable) {
+      punchDb!.run('COMMIT');
+      savePunchLogsDb();
+    } else {
+      db.run('COMMIT');
+      saveSqliteDb();
+    }
 
     // Verification Readback check
     let verified = false;
@@ -1756,7 +1863,7 @@ localRouter.post('/data/:table', async (req, res) => {
       if (itemsToVerify.length > 0) {
         const sampleId = itemsToVerify[0].id || (itemsToVerify[0] as any).id;
         if (sampleId) {
-          const verifyStmt = db.prepare(`SELECT id FROM ${sqlTable} WHERE id = ?`);
+          const verifyStmt = targetDb.prepare(`SELECT id FROM ${sqlTable} WHERE id = ?`);
           verifyStmt.bind([sampleId]);
           if (verifyStmt.step()) {
             verified = true;
@@ -1773,7 +1880,7 @@ localRouter.post('/data/:table', async (req, res) => {
       verificationStatus = 'WARNING';
     }
 
-      const dbPath = getSqliteDbPath();
+      const dbPath = isPunchDbTable ? getPunchLogsDbPath() : getSqliteDbPath();
       const isSuper = isSuperAdminUser(authUser);
       console.log(`[SQLite SAVE] Persisted ${itemsToVerify.length} records to ${sqlTable} at ${dbPath} (Verification: ${verified ? 'PASSED' : 'PENDING'})`);
 
@@ -1808,7 +1915,7 @@ localRouter.post('/data/:table', async (req, res) => {
         verified,
         verificationStatus,
         transaction: 'COMMITTED',
-        dbPath: isSuper ? dbPath : 'Database.db',
+        dbPath: isSuper ? dbPath : (isPunchDbTable ? 'PunchLogs.db' : 'Database.db'),
         table: sqlTable,
         timestamp: now,
         version: itemsToVerify.length === 1 ? itemsToVerify[0]?._version : undefined,
@@ -1825,6 +1932,12 @@ localRouter.post('/data/:table', async (req, res) => {
         const db = await getSqliteDb();
         db.run('ROLLBACK');
       } catch (rbErr) {}
+      if (needsPunchDb) {
+        try {
+          const pDb = await getPunchLogsDb();
+          pDb.run('ROLLBACK');
+        } catch {}
+      }
       recordSystemError(`save_${table}`, error);
       console.error(`[SQLite SAVE Error] Failed to save to ${table}:`, error);
       return res.status(500).json({
@@ -1834,7 +1947,11 @@ localRouter.post('/data/:table', async (req, res) => {
         verificationStatus: 'FAILED'
       });
     }
-  });
+  };
+
+  return needsPunchDb
+    ? withSqliteWriteLock(() => withPunchLogsWriteLock(runWrite))
+    : withSqliteWriteLock(runWrite);
 });
 
 // 5. Delete records with RBAC, scope validation, verified pre-delete backup & SSE broadcast
@@ -1858,14 +1975,19 @@ localRouter.post('/data/:table/delete', async (req, res) => {
     return res.status(403).json({ success: false, error: 'Access Denied: Missing employee delete permission.' });
   }
 
-  return withSqliteWriteLock(async () => {
+  const isPunchDbTable = PUNCH_DB_TABLES.has(table);
+
+  const runDelete = async () => {
     try {
       const db = await getSqliteDb();
+      const punchDb = isPunchDbTable ? await getPunchLogsDb() : null;
+      const targetDb = isPunchDbTable ? punchDb! : db;
 
       // Enforce employee scope & Super Admin lock before deleting
       if (!isSuperAdminUser(authUser)) {
         const allowedEmpIds = EMPLOYEE_SCOPED_TABLES.has(table) ? buildScopedEmployeeIdSet(db, authUser)! : null;
-        const selStmt = db.prepare(`SELECT * FROM ${sqlTable} WHERE id = ?`);
+        const selectExpr = sqlTable === 'punch_logs' ? '*, raw_data AS data' : '*';
+        const selStmt = targetDb.prepare(`SELECT ${selectExpr} FROM ${sqlTable} WHERE id = ?`);
         try {
           for (const targetId of idList) {
             if (!targetId) continue;
@@ -1906,16 +2028,18 @@ localRouter.post('/data/:table/delete', async (req, res) => {
 
       // Mandatory verified safety backup before multi-record or employee deletion
       if (idList.length >= 3 || sqlTable === 'employees') {
-        const bPath = _createDatabaseBackupUnlocked(`before_delete_${sqlTable}`);
+        const bPath = isPunchDbTable
+          ? _createPunchLogsBackupUnlocked(`before_delete_${sqlTable}`)
+          : _createDatabaseBackupUnlocked(`before_delete_${sqlTable}`);
         const vBackup = await verifyBackupFile(path.basename(bPath));
         if (!vBackup.valid) {
           throw new Error(`Safety backup verification failed before delete: ${vBackup.error || 'invalid'}`);
         }
       }
 
-      try { db.run('ROLLBACK'); } catch (e) {}
-      db.run('BEGIN TRANSACTION');
-      const stmt = db.prepare(`DELETE FROM ${sqlTable} WHERE id = ?`);
+      try { targetDb.run('ROLLBACK'); } catch {}
+      targetDb.run('BEGIN TRANSACTION');
+      const stmt = targetDb.prepare(`DELETE FROM ${sqlTable} WHERE id = ?`);
       let deletedCount = 0;
       for (const id of idList) {
         if (id) {
@@ -1924,14 +2048,18 @@ localRouter.post('/data/:table/delete', async (req, res) => {
         }
       }
       stmt.free();
-      db.run('COMMIT');
-      saveSqliteDb();
+      targetDb.run('COMMIT');
+      if (isPunchDbTable) {
+        savePunchLogsDb();
+      } else {
+        saveSqliteDb();
+      }
 
       // Readback verification for deletion: verify deleted IDs are gone
       let verified = true;
       if (idList.length > 0 && idList[0]) {
         try {
-          const verifyStmt = db.prepare(`SELECT id FROM ${sqlTable} WHERE id = ?`);
+          const verifyStmt = targetDb.prepare(`SELECT id FROM ${sqlTable} WHERE id = ?`);
           verifyStmt.bind([idList[0]]);
           if (verifyStmt.step()) {
             verified = false;
@@ -1943,7 +2071,7 @@ localRouter.post('/data/:table/delete', async (req, res) => {
       }
 
       const now = new Date().toISOString();
-      const dbPath = getSqliteDbPath();
+      const dbPath = isPunchDbTable ? getPunchLogsDbPath() : getSqliteDbPath();
       const sseType = getSseEventForTable(table);
       if (sseType && deletedCount > 0) {
         broadcastSseEvent(sseType, {
@@ -1964,14 +2092,20 @@ localRouter.post('/data/:table/delete', async (req, res) => {
         verified,
         verificationStatus: verified ? 'PASSED' : 'FAILED',
         transaction: 'COMMITTED',
-        dbPath: isSuperAdminUser(authUser) ? dbPath : 'Database.db',
+        dbPath: isSuperAdminUser(authUser) ? dbPath : (isPunchDbTable ? 'PunchLogs.db' : 'Database.db'),
         timestamp: now
       });
     } catch (error: any) {
       try {
         const db = await getSqliteDb();
         db.run('ROLLBACK');
-      } catch (rbErr) {}
+      } catch {}
+      if (isPunchDbTable) {
+        try {
+          const pDb = await getPunchLogsDb();
+          pDb.run('ROLLBACK');
+        } catch {}
+      }
       recordSystemError(`delete_${table}`, error);
       console.error(`[SQLite DELETE Error] Failed to delete from ${table}:`, error);
       return res.status(500).json({
@@ -1981,40 +2115,64 @@ localRouter.post('/data/:table/delete', async (req, res) => {
         verificationStatus: 'FAILED'
       });
     }
-  });
+  };
+
+  return isPunchDbTable
+    ? withSqliteWriteLock(() => withPunchLogsWriteLock(runDelete))
+    : withSqliteWriteLock(runDelete);
 });
 
 // 5b. Database Verification Health Check (100% Read-Only)
 localRouter.get('/verify-db', async (req, res) => {
   try {
     const dbPath = getSqliteDbPath();
-    const { integrity, counts } = await withReadOnlySqliteSnapshot((db) => {
-      let check = 'WARNING';
-      try {
-        const checkRes = db.exec('PRAGMA integrity_check;');
-        check = (checkRes.length > 0 && checkRes[0].values?.[0]?.[0] === 'ok') ? 'PASSED' : 'WARNING';
-      } catch {}
-
-      const tableCounts: Record<string, number> = {};
-      const tables = ['employees', 'attendance_punches', 'payroll_runs', 'roster_assignments', 'documents', 'audit_logs'];
-      for (const t of tables) {
+    const punchDbPath = getPunchLogsDbPath();
+    const { integrity, punchLogsIntegrity, counts } = await withReadOnlySqliteSnapshot((db) =>
+      withReadOnlyPunchLogsSnapshot((punchDb) => {
+        let check = 'WARNING';
         try {
-          const cRes = db.exec(`SELECT COUNT(*) FROM ${t}`);
-          tableCounts[t] = cRes.length > 0 ? Number(cRes[0].values[0][0]) : 0;
-        } catch {
-          tableCounts[t] = 0;
-        }
-      }
-      return { integrity: check, counts: tableCounts };
-    });
+          const checkRes = db.exec('PRAGMA integrity_check;');
+          check = (checkRes.length > 0 && checkRes[0].values?.[0]?.[0] === 'ok') ? 'PASSED' : 'WARNING';
+        } catch {}
 
+        let pCheck = 'WARNING';
+        try {
+          const pCheckRes = punchDb.exec('PRAGMA quick_check;');
+          pCheck = (pCheckRes.length > 0 && pCheckRes[0].values?.[0]?.[0] === 'ok') ? 'PASSED' : 'WARNING';
+        } catch {}
+
+        const tableCounts: Record<string, number> = {};
+        const mainTables = ['employees', 'payroll_runs', 'roster_assignments', 'documents', 'audit_logs'];
+        for (const t of mainTables) {
+          try {
+            const cRes = db.exec(`SELECT COUNT(*) FROM ${t}`);
+            tableCounts[t] = cRes.length > 0 ? Number(cRes[0].values[0][0]) : 0;
+          } catch {
+            tableCounts[t] = 0;
+          }
+        }
+        try {
+          const pRes = punchDb.exec('SELECT COUNT(*) FROM punch_logs');
+          tableCounts.attendance_punches = pRes.length > 0 ? Number(pRes[0].values[0][0]) : 0;
+          tableCounts.punch_logs = tableCounts.attendance_punches;
+        } catch {
+          tableCounts.attendance_punches = 0;
+          tableCounts.punch_logs = 0;
+        }
+        return { integrity: check, punchLogsIntegrity: pCheck, counts: tableCounts };
+      })
+    );
+
+    const isSuper = isSuperAdminUser(getAuthUser(req));
     res.json({
       status: 'healthy',
       punchMode: zkPollingState.readOnlyMode ? 'READ_ONLY' : 'READ_WRITE',
       externalWriterMode: zkPollingState.readOnlyMode,
       integrityCheck: integrity,
-      databasePath: isSuperAdminUser(getAuthUser(req)) ? dbPath : 'Database.db',
-      rootFolder: isSuperAdminUser(getAuthUser(req)) ? getSanitizedRootFolder() : 'Protected Local Storage',
+      punchLogsIntegrityCheck: punchLogsIntegrity,
+      databasePath: isSuper ? dbPath : 'Database.db',
+      punchDbPath: isSuper ? punchDbPath : 'PunchLogs.db',
+      rootFolder: isSuper ? getSanitizedRootFolder() : 'Protected Local Storage',
       tableCounts: counts,
       timestamp: new Date().toISOString()
     });
@@ -2043,7 +2201,7 @@ localRouter.post('/backup', async (req, res) => {
       punchesCount: result.punchesCount,
       payrollRunsCount: result.payrollRunsCount,
       timestamp: new Date().toISOString(),
-      message: `Verified SQLite backup created: ${result.fileName} (${result.quickCheck})`
+      message: `Updated single SQLite backup: ${result.fileName} (${result.quickCheck})`
     });
   } catch (err: any) {
     recordSystemError('backup', err);
@@ -2132,8 +2290,10 @@ localRouter.get('/system-health', async (req, res) => {
     const authUser = getAuthUser(req);
     const isSuper = isSuperAdminUser(authUser);
     const dbPath = getSqliteDbPath();
+    const punchDbPath = getPunchLogsDbPath();
     const root = getSanitizedRootFolder();
     const healthMeta = getSqliteHealthMeta();
+    const punchHealthMeta = getPunchLogsHealthMeta();
 
     let dbFileSizeBytes = 0;
     let dbLastModified: string | null = null;
@@ -2145,36 +2305,56 @@ localRouter.get('/system-health', async (req, res) => {
       } catch {}
     }
 
-    const dbMetrics = await withReadOnlySqliteSnapshot((db) => {
-      let quickCheck = 'error';
+    let punchDbFileSizeBytes = 0;
+    let punchDbLastModified: string | null = null;
+    if (fs.existsSync(punchDbPath)) {
       try {
-        const chk = db.exec('PRAGMA quick_check;');
-        quickCheck = String(chk?.[0]?.values?.[0]?.[0] || 'error');
+        const st = fs.statSync(punchDbPath);
+        punchDbFileSizeBytes = st.size;
+        punchDbLastModified = st.mtime.toISOString();
       } catch {}
-      const countOf = (sql: string) => {
+    }
+
+    const dbMetrics = await withReadOnlySqliteSnapshot((db) =>
+      withReadOnlyPunchLogsSnapshot((punchDb) => {
+        let quickCheck = 'error';
         try {
-          const r = db.exec(sql);
-          return r.length > 0 && r[0].values.length > 0 ? Number(r[0].values[0][0] || 0) : 0;
-        } catch {
-          return 0;
-        }
-      };
-      let lastPunchTimestamp: string | null = null;
-      try {
-        const r = db.exec('SELECT MAX(punch_datetime) FROM attendance_punches');
-        if (r.length > 0 && r[0].values.length > 0 && r[0].values[0][0]) {
-          lastPunchTimestamp = String(r[0].values[0][0]);
-        }
-      } catch {}
-      return {
-        quickCheck,
-        totalEmployees: countOf('SELECT COUNT(*) FROM employees'),
-        activeEmployeesCount: countOf("SELECT COUNT(*) FROM employees WHERE status IS NULL OR status = '' OR LOWER(status) = 'active'"),
-        punchesCount: countOf('SELECT COUNT(*) FROM attendance_punches'),
-        payrollRunCount: countOf('SELECT COUNT(*) FROM payroll_runs'),
-        lastPunchTimestamp
-      };
-    });
+          const chk = db.exec('PRAGMA quick_check;');
+          quickCheck = String(chk?.[0]?.values?.[0]?.[0] || 'error');
+        } catch {}
+
+        let punchQuickCheck = 'error';
+        try {
+          const pChk = punchDb.exec('PRAGMA quick_check;');
+          punchQuickCheck = String(pChk?.[0]?.values?.[0]?.[0] || 'error');
+        } catch {}
+
+        const countOf = (targetDb: any, sql: string) => {
+          try {
+            const r = targetDb.exec(sql);
+            return r.length > 0 && r[0].values.length > 0 ? Number(r[0].values[0][0] || 0) : 0;
+          } catch {
+            return 0;
+          }
+        };
+        let lastPunchTimestamp: string | null = null;
+        try {
+          const r = punchDb.exec('SELECT MAX(punch_datetime) FROM punch_logs');
+          if (r.length > 0 && r[0].values.length > 0 && r[0].values[0][0]) {
+            lastPunchTimestamp = String(r[0].values[0][0]);
+          }
+        } catch {}
+        return {
+          quickCheck,
+          punchQuickCheck,
+          totalEmployees: countOf(db, 'SELECT COUNT(*) FROM employees'),
+          activeEmployeesCount: countOf(db, "SELECT COUNT(*) FROM employees WHERE status IS NULL OR status = '' OR LOWER(status) = 'active'"),
+          punchesCount: countOf(punchDb, 'SELECT COUNT(*) FROM punch_logs'),
+          payrollRunCount: countOf(db, 'SELECT COUNT(*) FROM payroll_runs'),
+          lastPunchTimestamp
+        };
+      })
+    );
 
     const backupsDir = path.join(root, 'Backups');
     let backupCount = 0;
@@ -2224,10 +2404,19 @@ localRouter.get('/system-health', async (req, res) => {
         quickCheck: dbMetrics.quickCheck,
         lastVerifiedAt: healthMeta.lastVerifiedAt
       },
+      punchLogsDbIntegrity: {
+        status: dbMetrics.punchQuickCheck === 'ok' ? 'ok' : 'error',
+        quickCheck: dbMetrics.punchQuickCheck,
+        lastVerifiedAt: punchHealthMeta.lastVerifiedAt
+      },
       dbFilePath: isSuper ? dbPath : 'Database.db',
       dbFileSizeBytes,
       dbFileSizeFormatted: `${(dbFileSizeBytes / (1024 * 1024)).toFixed(2)} MB`,
       dbLastModified,
+      punchDbFilePath: isSuper ? punchDbPath : 'PunchLogs.db',
+      punchDbFileSizeBytes,
+      punchDbFileSizeFormatted: `${(punchDbFileSizeBytes / (1024 * 1024)).toFixed(2)} MB`,
+      punchDbLastModified,
       activeEmployeesCount: dbMetrics.activeEmployeesCount,
       totalEmployeesCount: dbMetrics.totalEmployees,
       punchesCount: dbMetrics.punchesCount,
@@ -2895,7 +3084,7 @@ localRouter.post('/data/:table/purge', async (req, res) => {
   const { table } = req.params;
   const validTables: Record<string, string> = {
     employees: 'employees',
-    punches: 'attendance_punches',
+    punches: 'punch_logs',
     holidays: 'holidays',
     attendance: 'attendance',
     documents: 'documents',
@@ -2929,22 +3118,31 @@ localRouter.post('/data/:table/purge', async (req, res) => {
   const sqlTable = validTables[table];
   if (!sqlTable) return res.status(400).json({ error: 'Invalid table' });
 
-  return withSqliteWriteLock(async () => {
+  const isPunchDbTable = PUNCH_DB_TABLES.has(table);
+  const runPurge = async () => {
     try {
       const db = await getSqliteDb();
+      const punchDb = isPunchDbTable ? await getPunchLogsDb() : null;
+      const targetDb = isPunchDbTable ? punchDb! : db;
 
       // Mandatory verified safety backup BEFORE purge — abort with 500 if backup verification fails!
-      const bPath = _createDatabaseBackupUnlocked(`before_purge_${sqlTable}`);
+      const bPath = isPunchDbTable
+        ? _createPunchLogsBackupUnlocked(`before_purge_${sqlTable}`)
+        : _createDatabaseBackupUnlocked(`before_purge_${sqlTable}`);
       const vBackup = await verifyBackupFile(path.basename(bPath));
       if (!vBackup.valid) {
         throw new Error(`Pre-purge safety backup verification failed: ${vBackup.error || 'corrupt backup'}`);
       }
 
-      try { db.run('ROLLBACK'); } catch {}
-      db.run('BEGIN TRANSACTION');
-      db.run(`DELETE FROM ${sqlTable}`);
-      db.run('COMMIT');
-      saveSqliteDb();
+      try { targetDb.run('ROLLBACK'); } catch {}
+      targetDb.run('BEGIN TRANSACTION');
+      targetDb.run(`DELETE FROM ${sqlTable}`);
+      targetDb.run('COMMIT');
+      if (isPunchDbTable) {
+        savePunchLogsDb();
+      } else {
+        saveSqliteDb();
+      }
 
       const sseType = getSseEventForTable(table);
       if (sseType) {
@@ -2967,10 +3165,20 @@ localRouter.post('/data/:table/purge', async (req, res) => {
         const db = await getSqliteDb();
         db.run('ROLLBACK');
       } catch {}
+      if (isPunchDbTable) {
+        try {
+          const pDb = await getPunchLogsDb();
+          pDb.run('ROLLBACK');
+        } catch {}
+      }
       recordSystemError(`purge_${table}`, error);
       return res.status(500).json({ success: false, error: error.message });
     }
-  });
+  };
+
+  return isPunchDbTable
+    ? withSqliteWriteLock(() => withPunchLogsWriteLock(runPurge))
+    : withSqliteWriteLock(runPurge);
 });
 
 // 7. Local HR Document Upload (RBAC, Path Confinement & Write-Locked)
@@ -3236,11 +3444,95 @@ localRouter.post('/import-excel', async (req, res) => {
     return res.status(403).json({ success: false, error: 'Access Denied: Missing Shift Management permission.' });
   }
 
-  return withSqliteWriteLock(async () => {
+  const runImport = async () => {
     try {
       const db = await getSqliteDb();
+      const punchDb = type === 'punches' ? await getPunchLogsDb() : null;
       const now = new Date().toISOString();
       let importedCount = 0;
+
+      if (type === 'punches') {
+        const normalizedRows = rows
+          .map((r: any) => {
+            const empId = String(r.employeeId || r.employee_id || '').trim();
+            const empNo = String(r.employeeNo || r.deviceUserId || empId).trim();
+            const pDt = String(r.punchDatetime || r.punch_datetime || '').trim().replace(' ', 'T');
+            const verifyCode = Number(r.verifyCode ?? r.verifyMode ?? 0) || 0;
+            const workCode = Number(r.workCode ?? 0) || 0;
+            const id = String(r.id || `${empId}_${pDt.replace(/[:.-]/g, '')}_v${verifyCode}_w${workCode}`).trim();
+            if (!id || !empId || !pDt) return null;
+            return {
+              ...r,
+              id,
+              employeeId: empId,
+              employeeNo: empNo,
+              punchDatetime: pDt,
+              deviceId: String(r.deviceId || ''),
+              verifyCode,
+              workCode,
+              source: r.source || 'FileImport',
+            };
+          })
+          .filter(Boolean) as any[];
+
+        const validationRes = validateIncomingPunchesAgainstDb(db, normalizedRows, undefined, punchDb!);
+        const validRows = validationRes.acceptedPunches;
+        let duplicatesSkipped = 0;
+        const BATCH_SIZE = 500;
+
+        for (let offset = 0; offset < validRows.length; offset += BATCH_SIZE) {
+          const chunk = validRows.slice(offset, offset + BATCH_SIZE);
+          try { punchDb!.run('ROLLBACK'); } catch {}
+          punchDb!.run('BEGIN TRANSACTION');
+          const stmt = punchDb!.prepare(`
+            INSERT OR IGNORE INTO punch_logs (
+              id, device_id, device_name, device_ip, employee_no, employee_id,
+              employee_name, department, punch_datetime, verify_code, work_code,
+              in_out_mode, direction, source, mapping_status, raw_data, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'mapped', ?, ?)
+          `);
+          for (const r of chunk) {
+            stmt.run([
+              r.id,
+              String(r.deviceId || ''),
+              String(r.deviceName || ''),
+              String(r.deviceIP || ''),
+              String(r.employeeNo || r.employeeId),
+              r.employeeId,
+              String(r.employeeName || ''),
+              String(r.department || ''),
+              r.punchDatetime,
+              Number(r.verifyCode ?? r.verifyMode ?? 0) || 0,
+              Number(r.workCode ?? 0) || 0,
+              Number(r.inOutMode ?? 0) || 0,
+              String(r.direction || 'AUTO'),
+              r.source || 'FileImport',
+              JSON.stringify(r),
+              now
+            ]);
+            if (Number(punchDb!.getRowsModified() || 0) > 0) {
+              importedCount++;
+            } else {
+              duplicatesSkipped++;
+            }
+          }
+          stmt.free();
+          punchDb!.run('COMMIT');
+          savePunchLogsDb();
+        }
+
+        broadcastSseEvent('PunchSnapshotUpdated', { action: 'import', table: 'punches', affectedCount: importedCount, actorEmail: authUser?.email, timestamp: now });
+        return res.json({
+          success: true,
+          importedCount,
+          duplicatesSkipped,
+          holidayOverlapsSkipped: validationRes.rejectedOverlaps.length,
+          conflicts: validationRes.conflicts,
+          punchDbPath: isSuperAdminUser(authUser) ? getPunchLogsDbPath() : 'PunchLogs.db',
+          message: `Successfully imported ${importedCount} punch records into PunchLogs.db (${duplicatesSkipped} duplicates skipped, ${validationRes.rejectedOverlaps.length} holiday overlaps prevented).`
+        });
+      }
+
       try { db.run('ROLLBACK'); } catch(e) {}
       db.run('BEGIN TRANSACTION');
 
@@ -3278,53 +3570,6 @@ localRouter.post('/import-excel', async (req, res) => {
           importedCount++;
         }
         stmt.free();
-      } else if (type === 'punches') {
-        const normalizedRows = rows
-          .map((r: any) => {
-            const empId = String(r.employeeId || r.employee_id || '').trim();
-            const pDt = String(r.punchDatetime || r.punch_datetime || '').trim();
-            const id = String(r.id || `${empId}_${pDt.replace(/[:.-]/g, '')}`).trim();
-            if (!id || !empId || !pDt) return null;
-            return {
-              ...r,
-              id,
-              employeeId: empId,
-              punchDatetime: pDt,
-              deviceId: r.deviceId || '',
-              source: r.source || 'FileImport',
-            };
-          })
-          .filter(Boolean) as any[];
-
-        const validationRes = validateIncomingPunchesAgainstDb(db, normalizedRows);
-        const validRows = validationRes.acceptedPunches;
-
-        const stmt = db.prepare(`
-          INSERT INTO attendance_punches (id, employee_id, punch_datetime, device_id, source, data, created_at)
-          VALUES (?, ?, ?, ?, ?, ?, ?)
-          ON CONFLICT(id) DO UPDATE SET
-            employee_id=excluded.employee_id,
-            punch_datetime=excluded.punch_datetime,
-            device_id=excluded.device_id,
-            source=excluded.source,
-            data=excluded.data
-        `);
-        for (const r of validRows) {
-          stmt.run([r.id, r.employeeId, r.punchDatetime, r.deviceId || '', r.source || 'FileImport', JSON.stringify(r), now]);
-          importedCount++;
-        }
-        stmt.free();
-
-        db.run('COMMIT');
-        saveSqliteDb();
-        broadcastSseEvent('PunchSnapshotUpdated', { action: 'import', table: 'punches', affectedCount: importedCount, actorEmail: authUser?.email, timestamp: now });
-        return res.json({
-          success: true,
-          importedCount,
-          holidayOverlapsSkipped: validationRes.rejectedOverlaps.length,
-          conflicts: validationRes.conflicts,
-          message: `Successfully imported ${importedCount} punch records into SQLite (${validationRes.rejectedOverlaps.length} holiday overlaps prevented).`
-        });
       } else if (type === 'shift_assignments') {
         const stmt = db.prepare(`
           INSERT INTO shift_assignments (id, data)
@@ -3358,10 +3603,20 @@ localRouter.post('/import-excel', async (req, res) => {
         const db = await getSqliteDb();
         db.run('ROLLBACK');
       } catch {}
+      if (type === 'punches') {
+        try {
+          const pDb = await getPunchLogsDb();
+          pDb.run('ROLLBACK');
+        } catch {}
+      }
       recordSystemError('import_excel', error);
       return res.status(500).json({ error: error.message });
     }
-  });
+  };
+
+  return type === 'punches'
+    ? withSqliteWriteLock(() => withPunchLogsWriteLock(runImport))
+    : withSqliteWriteLock(runImport);
 });
 
 // 14. Real Local Backend Diagnostics Endpoint (Super Admin Only, Write-Locked, Parameterized SQL)

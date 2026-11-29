@@ -97,6 +97,7 @@ export function setRootFolder(newPath: string) {
   if (newPath && typeof newPath === 'string') {
     process.env.LOCAL_STORAGE_PATH = newPath.trim();
     process.env.LOCAL_DB_PATH = path.join(newPath.trim(), 'Database.db');
+    process.env.LOCAL_PUNCH_DB_PATH = path.join(newPath.trim(), 'PunchLogs.db');
     initLocalDirectories();
   }
 }
@@ -760,6 +761,8 @@ export async function getSqliteDb(): Promise<Database> {
     console.warn('[SQLite] Notice during employee joining_date auto-normalization:', migErr);
   }
 
+  consolidateLegacyBackupFiles();
+
   if (!dbExists || !loadedSuccessfully) {
     saveSqliteDb();
   }
@@ -819,7 +822,7 @@ export async function resetSqliteDb(): Promise<Database> {
   const dbPath = getSqliteDbPath();
   if (fs.existsSync(dbPath)) {
     try {
-      const corruptPath = `${dbPath}.corrupted_${Date.now()}`;
+      const corruptPath = `${dbPath}.corrupted`;
       fs.copyFileSync(dbPath, corruptPath);
       fs.unlinkSync(dbPath);
     } catch (e) {
@@ -841,48 +844,143 @@ function assertValidSqliteBuffer(buf: Buffer, contextLabel: string) {
   }
 }
 
-export function _createDatabaseBackupUnlocked(label?: string): string {
+export function consolidateLegacyBackupFiles(): { removedCount: number; singleBackupPath: string } {
+  const root = getSanitizedRootFolder();
+  const backupDir = path.join(root, 'Backups');
+  const singleDbBackupPath = path.join(backupDir, 'Database_backup.db');
+  const singlePunchBackupPath = path.join(backupDir, 'PunchLogs_backup.db');
+  let removedCount = 0;
+
+  try {
+    // Clean up any leftover .tmp files in root directory
+    if (fs.existsSync(root)) {
+      for (const entry of fs.readdirSync(root)) {
+        if (entry.includes('.db.tmp')) {
+          try {
+            fs.unlinkSync(path.join(root, entry));
+            removedCount++;
+          } catch {}
+        }
+      }
+    }
+  } catch {}
+
+  if (!fs.existsSync(backupDir)) {
+    return { removedCount, singleBackupPath: singleDbBackupPath };
+  }
+
+  try {
+    const entries = fs.readdirSync(backupDir);
+
+    // Clean up stale .tmp files inside Backups/
+    for (const f of entries) {
+      if (f.includes('.tmp')) {
+        try {
+          fs.unlinkSync(path.join(backupDir, f));
+          removedCount++;
+        } catch {}
+      }
+    }
+
+    const consolidatePrefix = (prefix: string, targetPath: string, targetName: string) => {
+      const legacyFiles = entries
+        .filter(f => f.startsWith(prefix) && f !== targetName && f.endsWith('.db'))
+        .map(f => {
+          const full = path.join(backupDir, f);
+          try {
+            return { name: f, full, mtimeMs: fs.statSync(full).mtimeMs };
+          } catch {
+            return null;
+          }
+        })
+        .filter((x): x is { name: string; full: string; mtimeMs: number } => Boolean(x))
+        .sort((a, b) => b.mtimeMs - a.mtimeMs);
+
+      if (legacyFiles.length === 0) return;
+
+      if (!fs.existsSync(targetPath)) {
+        for (const lf of legacyFiles) {
+          try {
+            const buf = fs.readFileSync(lf.full);
+            assertValidSqliteBuffer(buf, `Promote ${lf.name}`);
+            fs.renameSync(lf.full, targetPath);
+            break;
+          } catch {
+            // try next newest
+          }
+        }
+      }
+
+      for (const lf of legacyFiles) {
+        if (fs.existsSync(lf.full)) {
+          try {
+            fs.unlinkSync(lf.full);
+            removedCount++;
+          } catch {}
+        }
+      }
+    };
+
+    consolidatePrefix('Database_backup_', singleDbBackupPath, 'Database_backup.db');
+    consolidatePrefix('PunchLogs_backup_', singlePunchBackupPath, 'PunchLogs_backup.db');
+
+    if (removedCount > 0) {
+      console.log(`[SQLite Backup] Consolidated ${removedCount} old backup/temp files into single backup file(s) in ${backupDir}`);
+    }
+  } catch (err) {
+    console.warn('[SQLite Backup] Notice during legacy backup consolidation:', err);
+  }
+
+  return { removedCount, singleBackupPath: singleDbBackupPath };
+}
+
+export function _createDatabaseBackupUnlocked(_label?: string): string {
   const dbPath = activeDbPath || getSqliteDbPath();
   const backupDir = path.join(getSanitizedRootFolder(), 'Backups');
   if (!fs.existsSync(backupDir)) {
     fs.mkdirSync(backupDir, { recursive: true });
   }
 
-  const pad = (n: number) => n.toString().padStart(2, '0');
-  const d = new Date();
-  const dateStr = `${d.getFullYear()}${pad(d.getMonth() + 1)}${pad(d.getDate())}_${pad(d.getHours())}${pad(d.getMinutes())}${pad(d.getSeconds())}_${String(d.getMilliseconds()).padStart(3, '0')}`;
-  const suffix = label ? `_${label.replace(/[^a-zA-Z0-9_-]/g, '_')}` : '';
-  const backupFileName = `Database_backup_${dateStr}${suffix}.db`;
+  // Always write/update ONE single backup file in-place instead of creating multiple timestamped files
+  const backupFileName = 'Database_backup.db';
   const backupPath = path.join(backupDir, backupFileName);
-  const tmpPath = `${backupPath}.tmp.${Date.now()}`;
+  const tmpPath = `${backupPath}.tmp`;
 
-  let diskIsNewer = false;
-  if (fs.existsSync(dbPath)) {
-    try {
-      const st = fs.statSync(dbPath);
-      if (st.size > 0 && activeDbMtimeMs > 0 && st.mtimeMs > activeDbMtimeMs + 5) {
-        diskIsNewer = true;
+  try {
+    let diskIsNewer = false;
+    if (fs.existsSync(dbPath)) {
+      try {
+        const st = fs.statSync(dbPath);
+        if (st.size > 0 && activeDbMtimeMs > 0 && st.mtimeMs > activeDbMtimeMs + 5) {
+          diskIsNewer = true;
+        }
+      } catch {}
+    }
+
+    if (diskIsNewer || !dbInstance) {
+      if (!fs.existsSync(dbPath)) {
+        throw new Error(`Cannot create backup: database file not found at ${dbPath}`);
       }
+      fs.copyFileSync(dbPath, tmpPath);
+    } else {
+      const data = dbInstance.export();
+      fs.writeFileSync(tmpPath, Buffer.from(data));
+    }
+
+    const buf = fs.readFileSync(tmpPath);
+    assertValidSqliteBuffer(buf, 'Backup creation');
+    fs.renameSync(tmpPath, backupPath);
+
+    consolidateLegacyBackupFiles();
+
+    sqliteHealthMeta.lastBackupPath = backupPath;
+    console.log(`[SQLite Backup] Updated single backup at: ${backupPath} (${buf.length} bytes)`);
+    return backupPath;
+  } finally {
+    try {
+      if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
     } catch {}
   }
-
-  if (diskIsNewer || !dbInstance) {
-    if (!fs.existsSync(dbPath)) {
-      throw new Error(`Cannot create backup: database file not found at ${dbPath}`);
-    }
-    fs.copyFileSync(dbPath, tmpPath);
-  } else {
-    const data = dbInstance.export();
-    fs.writeFileSync(tmpPath, Buffer.from(data));
-  }
-
-  const buf = fs.readFileSync(tmpPath);
-  assertValidSqliteBuffer(buf, 'Backup creation');
-  fs.renameSync(tmpPath, backupPath);
-
-  sqliteHealthMeta.lastBackupPath = backupPath;
-  console.log(`[SQLite Backup] Created backup at: ${backupPath} (${buf.length} bytes)`);
-  return backupPath;
 }
 
 export function createDatabaseBackup(label?: string): string {
@@ -944,7 +1042,7 @@ export async function verifyBackupFile(fileNameOrPath: string): Promise<{
       sizeBytes: stats.size,
       quickCheck,
       employeesCount: safeCount('employees'),
-      punchesCount: safeCount('attendance_punches'),
+      punchesCount: safeCount('punch_logs') || safeCount('attendance_punches'),
       payrollRunsCount: safeCount('payroll_runs')
     };
   } catch (err: any) {
@@ -1108,9 +1206,15 @@ export function saveSqliteDb() {
       fs.mkdirSync(dir, { recursive: true });
     }
 
-    const tmpPath = `${targetPath}.tmp.${Date.now()}`;
-    fs.writeFileSync(tmpPath, buffer);
-    fs.renameSync(tmpPath, targetPath);
+    const tmpPath = `${targetPath}.tmp`;
+    try {
+      fs.writeFileSync(tmpPath, buffer);
+      fs.renameSync(tmpPath, targetPath);
+    } finally {
+      try {
+        if (fs.existsSync(tmpPath)) fs.unlinkSync(tmpPath);
+      } catch {}
+    }
 
     try {
       const savedStats = fs.statSync(targetPath);

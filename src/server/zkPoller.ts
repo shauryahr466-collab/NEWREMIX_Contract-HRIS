@@ -1,6 +1,13 @@
 import fs from 'fs';
 import path from 'path';
 import { getSqliteDb, saveSqliteDb, getSqliteDbPath, getSanitizedRootFolder, withSqliteWriteLock, withReadOnlySqliteSnapshot, recordSystemError } from './sqliteDb.js';
+import {
+  getPunchLogsDb,
+  savePunchLogsDb,
+  getPunchLogsDbPath,
+  withPunchLogsWriteLock,
+  withReadOnlyPunchLogsSnapshot
+} from './punchLogsDb.js';
 import { fetchZkHardwareData, testZkHardwareConnection, ZkDeviceUser, ZkRawPunch } from './zkProtocol.js';
 import { validateIncomingPunchesAgainstDb } from './holidayValidationService.js';
 import { broadcastSseEvent } from './realtimeHub.js';
@@ -16,6 +23,7 @@ export interface ZkPollingStatus {
   totalPollsRun: number;
   database: string;
   dbPath: string;
+  punchDbPath: string;
   lastObservedPunchCount?: number;
   lastObservedMaxPunchDatetime?: string | null;
   lastObservedDbMtimeMs?: number;
@@ -32,10 +40,27 @@ export const zkPollingState: ZkPollingStatus = {
   totalPollsRun: 0,
   database: 'SQLite',
   dbPath: getSqliteDbPath(),
+  punchDbPath: getPunchLogsDbPath(),
   lastObservedPunchCount: undefined,
   lastObservedMaxPunchDatetime: null,
   lastObservedDbMtimeMs: 0
 };
+
+// Per-device mutex chain to serialize overlapping/concurrent syncs cleanly with zero duplicates
+const deviceSyncMutex = new Map<string, Promise<any>>();
+
+function runWithDeviceMutex<T>(deviceKey: string, fn: () => Promise<T>): Promise<T> {
+  const prev = deviceSyncMutex.get(deviceKey) || Promise.resolve();
+  const next = prev.then(() => fn(), () => fn());
+  const tracked = next.catch(() => {});
+  deviceSyncMutex.set(deviceKey, tracked);
+  next.finally(() => {
+    if (deviceSyncMutex.get(deviceKey) === tracked) {
+      deviceSyncMutex.delete(deviceKey);
+    }
+  });
+  return next;
+}
 
 export function setZkCollectorMode(allowDirectWrite: boolean) {
   zkPollingState.readOnlyMode = !allowDirectWrite;
@@ -54,7 +79,7 @@ export async function detectExternalPunchChangesReadOnly(): Promise<{
   dbSize: number;
   readOnlyMode: boolean;
 }> {
-  const dbPath = getSqliteDbPath();
+  const dbPath = getPunchLogsDbPath();
   let dbMtimeMs = 0;
   let dbSize = 0;
   try {
@@ -67,11 +92,11 @@ export async function detectExternalPunchChangesReadOnly(): Promise<{
     recordSystemError('zkPoller', err);
   }
 
-  const snapshotResult = await withReadOnlySqliteSnapshot((db) => {
+  const snapshotResult = await withReadOnlyPunchLogsSnapshot((punchDb) => {
     let punchCount = 0;
     let latestPunchDatetime: string | null = null;
     try {
-      const pRes = db.exec('SELECT COUNT(*), MAX(punch_datetime) FROM attendance_punches');
+      const pRes = punchDb.exec('SELECT COUNT(*), MAX(punch_datetime) FROM punch_logs');
       if (pRes.length > 0 && pRes[0].values.length > 0) {
         punchCount = Number(pRes[0].values[0][0] || 0);
         latestPunchDatetime = pRes[0].values[0][1] ? String(pRes[0].values[0][1]) : null;
@@ -93,6 +118,7 @@ export async function detectExternalPunchChangesReadOnly(): Promise<{
   zkPollingState.lastObservedDbMtimeMs = dbMtimeMs;
   zkPollingState.lastPollAt = new Date().toISOString();
   zkPollingState.totalPollsRun += 1;
+  zkPollingState.punchDbPath = dbPath;
   zkPollingState.lastPollResult = {
     success: true,
     readOnlyMode: zkPollingState.readOnlyMode,
@@ -289,11 +315,15 @@ export function parseAdmsAttlogText(text: string): ZkRawPunch[] {
           item.punchDateTime ?? item.punchDatetime ?? item.DateTime ?? item.recordTime ?? item.Time ?? item.timestamp
         );
         if (uid && dt) {
+          const workCodeVal = item.workCode ?? item.WorkCode;
           punches.push({
             deviceUserId: uid,
             punchDateTime: dt,
-            verifyMode: item.verifyMode !== undefined ? Number(item.verifyMode) : undefined,
-            inOutMode: item.inOutMode !== undefined ? Number(item.inOutMode) : undefined
+            verifyMode: item.verifyMode !== undefined ? Number(item.verifyMode) : (item.verifyCode !== undefined ? Number(item.verifyCode) : undefined),
+            inOutMode: item.inOutMode !== undefined ? Number(item.inOutMode) : undefined,
+            workCode: workCodeVal !== undefined ? Number(workCodeVal) || 0 : undefined,
+            employeeName: item.employeeName || item.name || undefined,
+            department: item.department || undefined
           });
         }
       }
@@ -320,19 +350,21 @@ export function parseAdmsAttlogText(text: string): ZkRawPunch[] {
       continue;
     }
 
-    // 2. Key=Value ADMS / Push SDK format (e.g. PIN=101\tDateTime=2026-08-03 08:30:12\tVerified=1\tStatus=0)
+    // 2. Key=Value ADMS / Push SDK format (e.g. PIN=101\tDateTime=2026-08-03 08:30:12\tVerified=1\tStatus=0\tWorkCode=0)
     if (/(?:PIN|UserID|UserSn)\s*=/i.test(line) && /(?:DateTime|Time|RecordTime|AttTime)\s*=/i.test(line)) {
       const kvUid = extractKvField(line, ['PIN', 'UserID', 'UserSn']);
       const kvDtRaw = extractKvField(line, ['DateTime', 'Time', 'RecordTime', 'AttTime']);
-      const kvVerify = extractKvField(line, ['Verified', 'VerifyMode']);
+      const kvVerify = extractKvField(line, ['Verified', 'VerifyMode', 'VerifyCode']);
       const kvStatus = extractKvField(line, ['Status', 'InOutMode']);
+      const kvWorkCode = extractKvField(line, ['WorkCode', 'Work']);
       const dt = normalizeZkDateTime(kvDtRaw);
       if (kvUid && dt) {
         punches.push({
           deviceUserId: kvUid,
           punchDateTime: dt,
           verifyMode: kvVerify ? Number(kvVerify) || 0 : undefined,
-          inOutMode: kvStatus ? Number(kvStatus) || 0 : undefined
+          inOutMode: kvStatus ? Number(kvStatus) || 0 : undefined,
+          workCode: kvWorkCode ? Number(kvWorkCode) || 0 : undefined
         });
       }
       continue;
@@ -374,7 +406,8 @@ export function parseAdmsAttlogText(text: string): ZkRawPunch[] {
       deviceUserId: uid,
       punchDateTime: dt,
       inOutMode: parts[2] && !parts[2].includes(':') ? Number(parts[2]) || 0 : undefined,
-      verifyMode: parts[3] ? Number(parts[3]) || 0 : undefined
+      verifyMode: parts[3] ? Number(parts[3]) || 0 : undefined,
+      workCode: parts[4] && /^\d+$/.test(parts[4]) ? Number(parts[4]) || 0 : undefined
     });
   }
   return punches;
@@ -396,7 +429,7 @@ interface SystemDirectoryContext {
   duplicateMergeMinutes: number;
 }
 
-function loadSystemContext(db: any): SystemDirectoryContext {
+function loadSystemContext(db: any, punchDb: any): SystemDirectoryContext {
   const activeEmpIds = new Set<string>();
   const inactiveEmpIds = new Set<string>();
   const empLookup = new Map<string, string>();
@@ -503,14 +536,15 @@ function loadSystemContext(db: any): SystemDirectoryContext {
   }
 
   try {
-    const pRes = db.exec('SELECT id, employee_id, punch_datetime FROM attendance_punches');
+    const pRes = punchDb.exec('SELECT id, employee_id, punch_datetime, mapping_status FROM punch_logs');
     if (pRes.length > 0) {
       for (const row of pRes[0].values) {
         const pId = String(row[0] || '').trim();
         const eId = String(row[1] || '').trim();
         const pDt = String(row[2] || '').trim().replace(' ', 'T').slice(0, 19);
+        const status = String(row[3] || 'mapped').trim();
         if (pId) existingPunchIds.add(pId);
-        if (eId && pDt) {
+        if (eId && pDt && status === 'mapped') {
           existingPunchEmpTimes.add(`${eId}|${pDt}`);
           const tsMs = parseWallClockMs(pDt);
           if (!isNaN(tsMs)) {
@@ -525,17 +559,25 @@ function loadSystemContext(db: any): SystemDirectoryContext {
       }
     }
   } catch (e) {
-    console.warn('[ZKPoller] Punch index load note:', e);
+    console.warn('[ZKPoller] PunchLogs.db index load note:', e);
   }
 
   try {
-    const uRes = db.exec('SELECT data FROM zk_unmapped_punches');
+    const uRes = punchDb.exec('SELECT device_id, device_user_id, punch_datetime, data FROM zk_unmapped_punches');
     if (uRes.length > 0) {
       for (const row of uRes[0].values) {
         try {
-          const u = JSON.parse(String(row[0]));
-          const key = `${String(u.deviceUserId || '').trim()}|${String(u.punchDateTime || '').replace(' ', 'T').slice(0, 19)}`;
-          existingUnmappedKeys.add(key);
+          const dId = String(row[0] || '').trim();
+          const devUid = String(row[1] || '').trim();
+          const dt = String(row[2] || '').replace(' ', 'T').slice(0, 19);
+          if (dId && devUid && dt) {
+            existingUnmappedKeys.add(`${dId}|${devUid}|${dt}`);
+          } else if (row[3]) {
+            const u = JSON.parse(String(row[3]));
+            existingUnmappedKeys.add(
+              `${String(u.deviceId || '').trim()}|${String(u.deviceUserId || '').trim()}|${String(u.punchDateTime || '').replace(' ', 'T').slice(0, 19)}`
+            );
+          }
         } catch {}
       }
     }
@@ -590,16 +632,16 @@ function resolveEmployeeForDeviceUser(ctx: SystemDirectoryContext, rawDevUserId:
   return { isActive: false, isInactive: false };
 }
 
-function updateDeviceStatsFromSqlite(db: any, overrides?: Map<string, Partial<any>>) {
+function updateDeviceStatsFromSqlite(db: any, punchDb: any, overrides?: Map<string, Partial<any>>) {
   const statsByDev = new Map<string, { logs: number; users: Set<string> }>();
   let totalSystemLogs = 0;
 
   try {
-    const pRes = db.exec('SELECT device_id, employee_id FROM attendance_punches');
+    const pRes = punchDb.exec('SELECT device_id, employee_id, employee_no FROM punch_logs');
     if (pRes.length > 0) {
       for (const r of pRes[0].values) {
         const dId = String(r[0] || '').trim();
-        const eId = String(r[1] || '').trim();
+        const eId = String(r[1] || r[2] || '').trim();
         totalSystemLogs++;
         if (dId) {
           let entry = statsByDev.get(dId);
@@ -650,14 +692,18 @@ function updateDeviceStatsFromSqlite(db: any, overrides?: Map<string, Partial<an
   return { deviceCount: count, totalSystemLogs, activeEmpCount };
 }
 
-function appendSyncLogToSqlite(db: any, logEntry: {
+function appendSyncLogToSqlite(punchDb: any, logEntry: {
   deviceId: string;
   deviceName: string;
-  status: 'Success' | 'Failed';
+  deviceIP?: string;
+  connectionStatus?: 'Connected' | 'Not Connected';
+  status: 'Success' | 'Successful' | 'Partial' | 'Failed' | 'Not Connected';
   recordsRead: number;
   newRecords: number;
   duplicates: number;
-  errors: number;
+  failedRecords?: number;
+  errors?: number;
+  totalInDatabase?: number;
   durationMs: number;
   unmappedCount?: number;
   inactiveSkipped?: number;
@@ -667,16 +713,44 @@ function appendSyncLogToSqlite(db: any, logEntry: {
 }) {
   const now = new Date().toISOString();
   const id = `synclog_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
-  const full = { id, timestamp: now, ...logEntry };
-  const stmt = db.prepare('INSERT INTO zk_sync_logs (id, data, created_at) VALUES (?, ?, ?)');
-  stmt.run([id, JSON.stringify(full), now]);
+  const normalizedStatus = logEntry.status === 'Success' ? 'Successful' : logEntry.status;
+  const failedCount = Number(logEntry.failedRecords ?? logEntry.errors ?? 0);
+  const full = {
+    id,
+    timestamp: now,
+    ...logEntry,
+    status: normalizedStatus,
+    failedRecords: failedCount,
+    errors: failedCount
+  };
+  const stmt = punchDb.prepare(`
+    INSERT INTO zk_sync_logs (
+      id, device_id, device_name, device_ip, status,
+      records_read, new_records, duplicates, failed_records, total_in_database,
+      data, created_at
+    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+  stmt.run([
+    id,
+    logEntry.deviceId || '',
+    logEntry.deviceName || '',
+    logEntry.deviceIP || '',
+    normalizedStatus,
+    Number(logEntry.recordsRead || 0),
+    Number(logEntry.newRecords || 0),
+    Number(logEntry.duplicates || 0),
+    failedCount,
+    Number(logEntry.totalInDatabase || 0),
+    JSON.stringify(full),
+    now
+  ]);
   stmt.free();
 
-  // Keep latest 200 sync logs to keep SQLite clean
+  // Keep latest 500 sync logs in PunchLogs.db
   try {
-    db.run(`
+    punchDb.run(`
       DELETE FROM zk_sync_logs WHERE id NOT IN (
-        SELECT id FROM zk_sync_logs ORDER BY created_at DESC LIMIT 200
+        SELECT id FROM zk_sync_logs ORDER BY created_at DESC LIMIT 500
       )
     `);
   } catch {}
@@ -690,125 +764,200 @@ export async function reconcileSystemDataInSqlite(): Promise<{
   activeEmployees: number;
   totalSystemLogs: number;
 }> {
-  return withSqliteWriteLock(async () => {
-    const db = await getSqliteDb();
-    const ctx = loadSystemContext(db);
-    const now = new Date().toISOString();
+  return withSqliteWriteLock(() =>
+    withPunchLogsWriteLock(async () => {
+      const db = await getSqliteDb();
+      const punchDb = await getPunchLogsDb();
+      const ctx = loadSystemContext(db, punchDb);
+      const now = new Date().toISOString();
 
-    let mappingsCreated = 0;
-    let unmappedResolved = 0;
-    let punchesAdded = 0;
+      let mappingsCreated = 0;
+      let unmappedResolved = 0;
+      let punchesAdded = 0;
 
-    try { db.run('ROLLBACK'); } catch {}
-    db.run('BEGIN TRANSACTION');
+      try { db.run('ROLLBACK'); } catch {}
+      try { punchDb.run('ROLLBACK'); } catch {}
+      db.run('BEGIN TRANSACTION');
+      punchDb.run('BEGIN TRANSACTION');
 
-    // 1. Ensure all Active Employees have zk_user_mappings rows persisted in SQLite
-    const mapStmt = db.prepare(`
-      INSERT INTO zk_user_mappings (id, device_user_id, employee_id, data)
-      VALUES (?, ?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET
-        device_user_id=excluded.device_user_id,
-        employee_id=excluded.employee_id,
-        data=excluded.data
-    `);
+      // 1. Ensure all Active Employees have zk_user_mappings rows persisted in Database.db
+      const mapStmt = db.prepare(`
+        INSERT INTO zk_user_mappings (id, device_user_id, employee_id, data)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          device_user_id=excluded.device_user_id,
+          employee_id=excluded.employee_id,
+          data=excluded.data
+      `);
 
-    for (const empId of ctx.activeEmpIds) {
-      if (ctx.existingMappedEmpIds.has(empId)) continue;
-      const mapId = `map_${empId}`;
-      const mappingObj = {
-        id: mapId,
-        deviceUserId: empId,
-        employeeId: empId,
-        employeeName: ctx.empNames.get(empId) || empId,
-        department: ctx.empDepartments.get(empId) || 'General',
-        mappedAt: ctx.empJoiningDates.get(empId) || now
-      };
-      mapStmt.run([mapId, empId, empId, JSON.stringify(mappingObj)]);
-      ctx.existingMappingsByDevUser.set(empId, empId);
-      ctx.existingMappedEmpIds.add(empId);
-      mappingsCreated++;
-    }
-    mapStmt.free();
+      for (const empId of ctx.activeEmpIds) {
+        if (ctx.existingMappedEmpIds.has(empId)) continue;
+        const mapId = `map_${empId}`;
+        const mappingObj = {
+          id: mapId,
+          deviceUserId: empId,
+          employeeId: empId,
+          employeeName: ctx.empNames.get(empId) || empId,
+          department: ctx.empDepartments.get(empId) || 'General',
+          mappedAt: ctx.empJoiningDates.get(empId) || now
+        };
+        mapStmt.run([mapId, empId, empId, JSON.stringify(mappingObj)]);
+        ctx.existingMappingsByDevUser.set(empId, empId);
+        ctx.existingMappedEmpIds.add(empId);
+        mappingsCreated++;
+      }
+      mapStmt.free();
 
-    // 2. Auto-resolve pending zk_unmapped_punches against Active Employees & mappings
-    const punchStmt = db.prepare(`
-      INSERT OR IGNORE INTO attendance_punches (id, employee_id, punch_datetime, device_id, source, data, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `);
-    const updateUnmappedStmt = db.prepare('UPDATE zk_unmapped_punches SET data = ? WHERE id = ?');
+      // 2. Promote unmapped rows inside PunchLogs.db punch_logs if employee now maps cleanly
+      try {
+        const unmPunchRes = punchDb.exec("SELECT id, employee_no, punch_datetime, raw_data FROM punch_logs WHERE mapping_status = 'unmapped' OR employee_id = ''");
+        if (unmPunchRes.length > 0) {
+          const promStmt = punchDb.prepare(
+            "UPDATE punch_logs SET employee_id = ?, employee_name = ?, department = ?, mapping_status = 'mapped', raw_data = ? WHERE id = ?"
+          );
+          for (const row of unmPunchRes[0].values) {
+            const pId = String(row[0] || '');
+            const empNo = String(row[1] || '').trim();
+            const dt = String(row[2] || '').trim();
+            const resolved = resolveEmployeeForDeviceUser(ctx, empNo);
+            if (!resolved.employeeId || !resolved.isActive) continue;
 
-    try {
-      const uRes = db.exec('SELECT id, data FROM zk_unmapped_punches');
-      if (uRes.length > 0) {
-        for (const row of uRes[0].values) {
-          const uId = String(row[0]);
-          let uObj: any = {};
-          try { uObj = JSON.parse(String(row[1] || '{}')); } catch { continue; }
-          if (uObj.status && uObj.status !== 'pending') continue;
+            const jDate = ctx.empJoiningDates.get(resolved.employeeId);
+            if (jDate && dt.slice(0, 10) < jDate) continue;
 
-          const resolved = resolveEmployeeForDeviceUser(ctx, String(uObj.deviceUserId || ''));
-          if (!resolved.employeeId || !resolved.isActive) continue;
-
-          const dt = normalizeZkDateTime(uObj.punchDateTime);
-          if (!dt) continue;
-
-          const jDate = ctx.empJoiningDates.get(resolved.employeeId);
-          if (jDate && dt.slice(0, 10) < jDate) {
-            uObj.status = 'resolved';
-            updateUnmappedStmt.run([JSON.stringify(uObj), uId]);
-            unmappedResolved++;
-            continue;
-          }
-
-          const empTimeKey = `${resolved.employeeId}|${dt}`;
-          if (!ctx.existingPunchEmpTimes.has(empTimeKey)) {
-            const txId = String(uObj.transactionId || `${uObj.deviceId || 'zk'}_${resolved.employeeId}_${dt.replace(/[:.-]/g, '')}`);
-            const pId = `zk_${txId.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
-            if (!ctx.existingPunchIds.has(pId)) {
-              const pObj = {
-                id: pId,
-                employeeId: resolved.employeeId,
-                punchDatetime: dt,
-                deviceId: uObj.deviceId || '',
-                deviceName: uObj.deviceName || 'ZKTeco Device',
-                deviceIP: uObj.deviceIP || '',
-                deviceUserId: uObj.deviceUserId,
-                source: 'ZKTeco',
-                syncTime: now,
-                transactionId: txId,
-                importFormat: 'standard'
-              };
-              punchStmt.run([pId, resolved.employeeId, dt, pObj.deviceId, 'ZKTeco', JSON.stringify(pObj), now]);
-              ctx.existingPunchIds.add(pId);
-              ctx.existingPunchEmpTimes.add(empTimeKey);
+            const empName = ctx.empNames.get(resolved.employeeId) || resolved.employeeId;
+            const dept = ctx.empDepartments.get(resolved.employeeId) || 'General';
+            let rawObj: any = {};
+            try { rawObj = JSON.parse(String(row[3] || '{}')); } catch {}
+            rawObj.employeeId = resolved.employeeId;
+            rawObj.employeeName = empName;
+            rawObj.department = dept;
+            rawObj.mappingStatus = 'mapped';
+            promStmt.run([resolved.employeeId, empName, dept, JSON.stringify(rawObj), pId]);
+            if (Number(punchDb.getRowsModified() || 0) > 0) {
+              ctx.existingPunchEmpTimes.add(`${resolved.employeeId}|${dt}`);
               punchesAdded++;
             }
           }
-
-          uObj.status = 'resolved';
-          updateUnmappedStmt.run([JSON.stringify(uObj), uId]);
-          unmappedResolved++;
+          promStmt.free();
         }
+      } catch (e) {
+        console.warn('[ZKPoller] punch_logs unmapped promotion note:', e);
       }
-    } catch (e) {
-      console.warn('[ZKPoller] Unmapped reconciliation note:', e);
-    }
-    punchStmt.free();
-    updateUnmappedStmt.free();
 
-    const stats = updateDeviceStatsFromSqlite(db);
-    db.run('COMMIT');
-    saveSqliteDb();
+      // 3. Auto-resolve pending zk_unmapped_punches against Active Employees & mappings in PunchLogs.db
+      const punchStmt = punchDb.prepare(`
+        INSERT OR IGNORE INTO punch_logs (
+          id, device_id, device_name, device_ip, employee_no, employee_id,
+          employee_name, department, punch_datetime, verify_code, work_code,
+          in_out_mode, direction, source, mapping_status, raw_data, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'mapped', ?, ?)
+      `);
+      const updateUnmappedStmt = punchDb.prepare('UPDATE zk_unmapped_punches SET data = ? WHERE id = ?');
 
-    return {
-      success: true,
-      mappingsCreated,
-      unmappedResolved,
-      punchesAdded,
-      activeEmployees: ctx.activeEmpIds.size,
-      totalSystemLogs: stats.totalSystemLogs
-    };
-  });
+      try {
+        const uRes = punchDb.exec('SELECT id, data FROM zk_unmapped_punches');
+        if (uRes.length > 0) {
+          for (const row of uRes[0].values) {
+            const uId = String(row[0]);
+            let uObj: any = {};
+            try { uObj = JSON.parse(String(row[1] || '{}')); } catch { continue; }
+            if (uObj.status && uObj.status !== 'pending') continue;
+
+            const resolved = resolveEmployeeForDeviceUser(ctx, String(uObj.deviceUserId || ''));
+            if (!resolved.employeeId || !resolved.isActive) continue;
+
+            const dt = normalizeZkDateTime(uObj.punchDateTime);
+            if (!dt) continue;
+
+            const jDate = ctx.empJoiningDates.get(resolved.employeeId);
+            if (jDate && dt.slice(0, 10) < jDate) {
+              uObj.status = 'resolved';
+              updateUnmappedStmt.run([JSON.stringify(uObj), uId]);
+              unmappedResolved++;
+              continue;
+            }
+
+            const empName = ctx.empNames.get(resolved.employeeId) || resolved.employeeId;
+            const dept = ctx.empDepartments.get(resolved.employeeId) || 'General';
+            const devId = String(uObj.deviceId || 'zk').trim();
+            const empNo = String(uObj.deviceUserId || resolved.employeeId).trim();
+            const verifyCode = Number(uObj.verifyCode ?? 0) || 0;
+            const workCode = Number(uObj.workCode ?? 0) || 0;
+            const txId = String(uObj.transactionId || `${devId}_${empNo}_${dt.replace(/[:.-]/g, '')}_v${verifyCode}_w${workCode}`);
+            const pId = `zk_${txId.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+            const pObj = {
+              id: pId,
+              employeeId: resolved.employeeId,
+              employeeNo: empNo,
+              employeeName: empName,
+              department: dept,
+              punchDatetime: dt,
+              deviceId: devId,
+              deviceName: uObj.deviceName || 'ZKTeco Device',
+              deviceIP: uObj.deviceIP || '',
+              deviceUserId: empNo,
+              verifyCode,
+              verifyMode: verifyCode,
+              workCode,
+              inOutMode: Number(uObj.inOutMode ?? 0) || 0,
+              direction: uObj.direction || 'AUTO',
+              source: 'ZKTeco',
+              syncTime: now,
+              transactionId: txId,
+              importFormat: 'standard'
+            };
+            punchStmt.run([
+              pId,
+              devId,
+              pObj.deviceName,
+              pObj.deviceIP,
+              empNo,
+              resolved.employeeId,
+              empName,
+              dept,
+              dt,
+              verifyCode,
+              workCode,
+              pObj.inOutMode,
+              pObj.direction,
+              'ZKTeco',
+              JSON.stringify(pObj),
+              now
+            ]);
+            if (Number(punchDb.getRowsModified() || 0) > 0) {
+              ctx.existingPunchIds.add(pId);
+              ctx.existingPunchEmpTimes.add(`${resolved.employeeId}|${dt}`);
+              punchesAdded++;
+            }
+
+            uObj.status = 'resolved';
+            updateUnmappedStmt.run([JSON.stringify(uObj), uId]);
+            unmappedResolved++;
+          }
+        }
+      } catch (e) {
+        console.warn('[ZKPoller] Unmapped reconciliation note:', e);
+      }
+      punchStmt.free();
+      updateUnmappedStmt.free();
+
+      const stats = updateDeviceStatsFromSqlite(db, punchDb);
+      punchDb.run('COMMIT');
+      db.run('COMMIT');
+      savePunchLogsDb();
+      saveSqliteDb();
+
+      return {
+        success: true,
+        mappingsCreated,
+        unmappedResolved,
+        punchesAdded,
+        activeEmployees: ctx.activeEmpIds.size,
+        totalSystemLogs: stats.totalSystemLogs
+      };
+    })
+  );
 }
 
 export interface IngestZkBatchParams {
@@ -823,7 +972,7 @@ export interface IngestZkBatchParams {
   durationMs?: number;
   latencyMs?: number;
   mode?: string;
-  status?: 'Success' | 'Failed';
+  status?: 'Success' | 'Successful' | 'Partial' | 'Failed' | 'Not Connected';
   deviceStatus?: 'online' | 'offline';
   errorMessage?: string;
   skippedUnchangedCount?: boolean;
@@ -835,320 +984,506 @@ export async function ingestZkPunchesToSqlite(params: IngestZkBatchParams): Prom
   success: boolean;
   deviceId: string;
   deviceName: string;
+  deviceIP: string;
+  connectionStatus: 'Connected' | 'Not Connected';
+  syncStatus: 'Successful' | 'Partial' | 'Failed' | 'Not Connected';
+  status: 'Successful' | 'Partial' | 'Failed' | 'Not Connected';
   recordsRead: number;
+  totalRetrieved: number;
   newRecords: number;
   duplicates: number;
+  failedRecords: number;
+  totalInDatabase: number;
   unmappedCount: number;
   inactiveSkipped: number;
   beforeJoiningSkipped: number;
   holidayOverlapsSkipped: number;
   mappingsAdded: number;
+  durationMs: number;
+  punchDbPath: string;
+  message: string;
 }> {
-  return withSqliteWriteLock(async () => {
-    const db = await getSqliteDb();
-    const ctx = loadSystemContext(db);
-    const now = new Date().toISOString();
+  return withSqliteWriteLock(() =>
+    withPunchLogsWriteLock(async () => {
+      const db = await getSqliteDb();
+      const punchDb = await getPunchLogsDb();
+      const ctx = loadSystemContext(db, punchDb);
+      const now = new Date().toISOString();
 
-    // Locate device in SQLite zk_devices
-    let resolvedDevId = String(params.deviceId || '').trim();
-    let resolvedDevName = String(params.deviceName || '').trim();
-    let resolvedDevIp = String(params.deviceIP || '').trim();
-    let resolvedDirection: 'AUTO' | 'IN' | 'OUT' = params.direction || 'AUTO';
+      // Locate device in Database.db zk_devices
+      let resolvedDevId = String(params.deviceId || '').trim();
+      let resolvedDevName = String(params.deviceName || '').trim();
+      let resolvedDevIp = String(params.deviceIP || '').trim();
+      let resolvedDirection: 'AUTO' | 'IN' | 'OUT' = params.direction || 'AUTO';
 
-    try {
-      const devRes = db.exec('SELECT id, data FROM zk_devices');
-      if (devRes.length > 0) {
-        for (const r of devRes[0].values) {
-          const id = String(r[0]);
-          let d: any = {};
-          try { d = JSON.parse(String(r[1] || '{}')); } catch {}
-          const matchesId = resolvedDevId && id === resolvedDevId;
-          const matchesSn = params.serialNumber && d.serialNumber && String(d.serialNumber).trim() === String(params.serialNumber).trim();
-          const matchesIp = resolvedDevIp && d.ip && String(d.ip).trim() === resolvedDevIp;
-          if (matchesId || matchesSn || matchesIp) {
-            resolvedDevId = id;
-            resolvedDevName = resolvedDevName || d.name || id;
-            resolvedDevIp = resolvedDevIp || d.ip || '';
-            if (!params.direction && (d.direction === 'IN' || d.direction === 'OUT' || d.direction === 'AUTO')) {
-              resolvedDirection = d.direction;
+      try {
+        const devRes = db.exec('SELECT id, data FROM zk_devices');
+        if (devRes.length > 0) {
+          for (const r of devRes[0].values) {
+            const id = String(r[0]);
+            let d: any = {};
+            try { d = JSON.parse(String(r[1] || '{}')); } catch {}
+            const matchesId = resolvedDevId && id === resolvedDevId;
+            const matchesSn = params.serialNumber && d.serialNumber && String(d.serialNumber).trim() === String(params.serialNumber).trim();
+            const matchesIp = resolvedDevIp && d.ip && String(d.ip).trim() === resolvedDevIp;
+            if (matchesId || matchesSn || matchesIp) {
+              resolvedDevId = id;
+              resolvedDevName = resolvedDevName || d.name || id;
+              resolvedDevIp = resolvedDevIp || d.ip || '';
+              if (!params.direction && (d.direction === 'IN' || d.direction === 'OUT' || d.direction === 'AUTO')) {
+                resolvedDirection = d.direction;
+              }
+              break;
             }
-            break;
+          }
+        }
+      } catch {}
+
+      if (!resolvedDevId) {
+        resolvedDevId = 'dev_office_192_168_13_103';
+      }
+      resolvedDevName = resolvedDevName || 'ZKTeco Device';
+
+      let newRecords = 0;
+      let duplicates = 0;
+      let failedRecords = 0;
+      let unmappedCount = 0;
+      let inactiveSkipped = 0;
+      let beforeJoiningSkipped = 0;
+      let holidayOverlapsSkipped = 0;
+      let mappingsAdded = 0;
+
+      // Build lookup for raw user metadata reported by ZKT device
+      const userMetaByUid = new Map<string, ZkDeviceUser>();
+      if (Array.isArray(params.users)) {
+        for (const u of params.users) {
+          const uid = String(u.deviceUserId || '').trim();
+          if (uid) userMetaByUid.set(uid, u);
+        }
+      }
+
+      // 1. Store enrolled users pulled from hardware that match Active Employees into Database.db
+      try { db.run('ROLLBACK'); } catch {}
+      db.run('BEGIN TRANSACTION');
+      if (Array.isArray(params.users) && params.users.length > 0) {
+        const mapStmt = db.prepare(`
+          INSERT INTO zk_user_mappings (id, device_user_id, employee_id, data)
+          VALUES (?, ?, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET employee_id=excluded.employee_id, data=excluded.data
+        `);
+        for (const u of params.users) {
+          const uid = String(u.deviceUserId || '').trim();
+          if (!uid) continue;
+          const resolved = resolveEmployeeForDeviceUser(ctx, uid);
+          if (resolved.employeeId && resolved.isActive && !ctx.existingMappingsByDevUser.has(uid)) {
+            const mapId = `map_${uid}`;
+            const mObj = {
+              id: mapId,
+              deviceUserId: uid,
+              employeeId: resolved.employeeId,
+              employeeName: ctx.empNames.get(resolved.employeeId) || u.name || resolved.employeeId,
+              department: ctx.empDepartments.get(resolved.employeeId) || 'General',
+              mappedAt: now
+            };
+            mapStmt.run([mapId, uid, resolved.employeeId, JSON.stringify(mObj)]);
+            ctx.existingMappingsByDevUser.set(uid, resolved.employeeId);
+            mappingsAdded++;
+          }
+        }
+        mapStmt.free();
+      }
+      db.run('COMMIT');
+
+      // 2. Validate & classify every punch retrieved from ZKT device cleanly
+      interface PreparedPunchRow {
+        id: string;
+        deviceId: string;
+        deviceName: string;
+        deviceIP: string;
+        employeeNo: string;
+        employeeId: string;
+        employeeName: string;
+        department: string;
+        punchDatetime: string;
+        verifyCode: number;
+        workCode: number;
+        inOutMode: number;
+        direction: string;
+        source: string;
+        mappingStatus: 'mapped' | 'unmapped' | 'inactive' | 'pre_joining' | 'holiday_skipped';
+        rawDataObj: Record<string, any>;
+      }
+
+      const validPunchesSorted: Array<{ raw: ZkRawPunch; dt: string }> = [];
+      for (const raw of params.punches || []) {
+        const rawUid = String(raw?.deviceUserId || '').trim();
+        const dt = normalizeZkDateTime(raw?.punchDateTime);
+        if (!rawUid || !dt) {
+          failedRecords++;
+          continue;
+        }
+        const yr = Number(dt.slice(0, 4));
+        if (!Number.isFinite(yr) || yr < 2000 || yr > 2099) {
+          failedRecords++;
+          continue;
+        }
+        validPunchesSorted.push({ raw, dt });
+      }
+      validPunchesSorted.sort((a, b) => a.dt.localeCompare(b.dt));
+
+      const preparedRows: PreparedPunchRow[] = [];
+      const mappedHolidayCandidates: any[] = [];
+
+      for (const { raw, dt } of validPunchesSorted) {
+        const rawUid = String(raw.deviceUserId || '').trim();
+        const resolved = resolveEmployeeForDeviceUser(ctx, rawUid);
+        const hwUser = userMetaByUid.get(rawUid);
+
+        const verifyCode = Number(raw.verifyMode ?? 0) || 0;
+        const workCode = Number(raw.workCode ?? 0) || 0;
+        const resolvedInOut =
+          resolvedDirection === 'IN'
+            ? 0
+            : resolvedDirection === 'OUT'
+              ? 1
+              : (Number(raw.inOutMode ?? 0) || 0);
+
+        const dtCompact = dt.replace(/[:.-]/g, '');
+        const pId = `zk_${resolvedDevId}_${rawUid}_${dtCompact}_v${verifyCode}_w${workCode}`.replace(/[^a-zA-Z0-9_-]/g, '_');
+
+        let mappingStatus: PreparedPunchRow['mappingStatus'] = 'mapped';
+        let empId = resolved.employeeId || '';
+
+        if (resolved.isInactive) {
+          mappingStatus = 'inactive';
+        } else if (!empId || !resolved.isActive) {
+          mappingStatus = 'unmapped';
+          empId = '';
+        } else {
+          const jDate = ctx.empJoiningDates.get(empId);
+          if (jDate && dt.slice(0, 10) < jDate) {
+            mappingStatus = 'pre_joining';
+          }
+        }
+
+        const empName = String(
+          raw.employeeName || (empId ? ctx.empNames.get(empId) : '') || hwUser?.name || ''
+        ).trim();
+        const department = String(
+          raw.department || (empId ? ctx.empDepartments.get(empId) : '') || ''
+        ).trim();
+
+        const rawDataObj: Record<string, any> = {
+          id: pId,
+          employeeId: empId || rawUid,
+          employeeNo: rawUid,
+          ...(empName ? { employeeName: empName } : {}),
+          ...(department ? { department } : {}),
+          punchDatetime: dt,
+          deviceId: resolvedDevId,
+          deviceName: resolvedDevName,
+          deviceIP: resolvedDevIp,
+          deviceUserId: rawUid,
+          verifyMode: verifyCode,
+          verifyCode,
+          workCode,
+          inOutMode: resolvedInOut,
+          direction: resolvedDirection,
+          mappingStatus,
+          source: 'ZKTeco',
+          syncTime: now,
+          transactionId: pId,
+          location: resolvedDevIp ? `${resolvedDevName} (${resolvedDevIp})` : resolvedDevName,
+          importFormat: 'standard',
+          ...(raw.rawFields ? { rawFields: raw.rawFields } : {})
+        };
+
+        const rowItem: PreparedPunchRow = {
+          id: pId,
+          deviceId: resolvedDevId,
+          deviceName: resolvedDevName,
+          deviceIP: resolvedDevIp,
+          employeeNo: rawUid,
+          employeeId: empId,
+          employeeName: empName,
+          department,
+          punchDatetime: dt,
+          verifyCode,
+          workCode,
+          inOutMode: resolvedInOut,
+          direction: resolvedDirection,
+          source: 'ZKTeco',
+          mappingStatus,
+          rawDataObj
+        };
+
+        if (mappingStatus === 'mapped') {
+          mappedHolidayCandidates.push({
+            id: pId,
+            employeeId: empId,
+            punchDatetime: dt,
+            deviceId: resolvedDevId,
+            source: 'ZKTeco'
+          });
+        }
+
+        preparedRows.push(rowItem);
+      }
+
+      // Batch-validate holiday overlap against Public Holiday Master DB (reads existing punches from PunchLogs.db)
+      if (mappedHolidayCandidates.length > 0) {
+        const holidayChecked = validateIncomingPunchesAgainstDb(db, mappedHolidayCandidates, undefined, punchDb);
+        const rejectedIds = new Set(holidayChecked.rejectedOverlaps.map((r: any) => String(r?.id || r?.punch?.id || '')));
+        if (rejectedIds.size > 0) {
+          for (const row of preparedRows) {
+            if (row.mappingStatus === 'mapped' && rejectedIds.has(row.id)) {
+              row.mappingStatus = 'holiday_skipped';
+              row.rawDataObj.mappingStatus = 'holiday_skipped';
+            }
           }
         }
       }
-    } catch {}
 
-    if (!resolvedDevId) {
-      resolvedDevId = 'dev_office_192_168_13_103';
-    }
-    resolvedDevName = resolvedDevName || 'ZKTeco Device';
+      // 3. Insert records into PunchLogs.db in chunked SQLite transactions (500 rows per commit)
+      // Duplicate protection relies strictly on UNIQUE INDEX idx_punch_logs_unique_event + INSERT OR IGNORE
+      const BATCH_SIZE = 500;
+      for (let offset = 0; offset < preparedRows.length; offset += BATCH_SIZE) {
+        const chunk = preparedRows.slice(offset, offset + BATCH_SIZE);
+        try { punchDb.run('ROLLBACK'); } catch {}
+        punchDb.run('BEGIN TRANSACTION');
 
-    try { db.run('ROLLBACK'); } catch {}
-    db.run('BEGIN TRANSACTION');
+        try {
+          const punchStmt = punchDb.prepare(`
+            INSERT OR IGNORE INTO punch_logs (
+              id, device_id, device_name, device_ip, employee_no, employee_id,
+              employee_name, department, punch_datetime, verify_code, work_code,
+              in_out_mode, direction, source, mapping_status, raw_data, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `);
+          const unmappedStmt = punchDb.prepare(`
+            INSERT OR IGNORE INTO zk_unmapped_punches (
+              id, device_id, device_user_id, punch_datetime, data, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?)
+          `);
 
-    let newRecords = 0;
-    let duplicates = 0;
-    let unmappedCount = 0;
-    let inactiveSkipped = 0;
-    let beforeJoiningSkipped = 0;
-    let holidayOverlapsSkipped = 0;
-    let mappingsAdded = 0;
+          for (const row of chunk) {
+            punchStmt.run([
+              row.id,
+              row.deviceId,
+              row.deviceName,
+              row.deviceIP,
+              row.employeeNo,
+              row.employeeId,
+              row.employeeName,
+              row.department,
+              row.punchDatetime,
+              row.verifyCode,
+              row.workCode,
+              row.inOutMode,
+              row.direction,
+              row.source,
+              row.mappingStatus,
+              JSON.stringify(row.rawDataObj),
+              now
+            ]);
+            const inserted = Number(punchDb.getRowsModified() || 0) > 0;
+            if (inserted) {
+              newRecords++;
+              if (row.mappingStatus === 'inactive') {
+                inactiveSkipped++;
+              } else if (row.mappingStatus === 'pre_joining') {
+                beforeJoiningSkipped++;
+              } else if (row.mappingStatus === 'holiday_skipped') {
+                holidayOverlapsSkipped++;
+              } else if (row.mappingStatus === 'unmapped') {
+                unmappedCount++;
+                const txId = `${row.deviceId}_${row.employeeNo}_${row.punchDatetime.replace(/[:.-]/g, '')}`;
+                const uId = `unmapped_${txId.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
+                const uObj = {
+                  id: uId,
+                  deviceId: row.deviceId,
+                  deviceName: row.deviceName,
+                  deviceIP: row.deviceIP,
+                  deviceUserId: row.employeeNo,
+                  employeeName: row.employeeName,
+                  punchDateTime: row.punchDatetime,
+                  verifyCode: row.verifyCode,
+                  workCode: row.workCode,
+                  transactionId: txId,
+                  status: 'pending'
+                };
+                unmappedStmt.run([uId, row.deviceId, row.employeeNo, row.punchDatetime, JSON.stringify(uObj), now]);
+              }
+            } else {
+              duplicates++;
+            }
+          }
 
-    // 1. Store any enrolled users pulled from hardware that match Active Employees
-    if (Array.isArray(params.users) && params.users.length > 0) {
-      const mapStmt = db.prepare(`
-        INSERT INTO zk_user_mappings (id, device_user_id, employee_id, data)
-        VALUES (?, ?, ?, ?)
-        ON CONFLICT(id) DO UPDATE SET employee_id=excluded.employee_id, data=excluded.data
-      `);
-      for (const u of params.users) {
-        const uid = String(u.deviceUserId || '').trim();
-        if (!uid) continue;
-        const resolved = resolveEmployeeForDeviceUser(ctx, uid);
-        if (resolved.employeeId && resolved.isActive && !ctx.existingMappingsByDevUser.has(uid)) {
-          const mapId = `map_${uid}`;
-          const mObj = {
-            id: mapId,
-            deviceUserId: uid,
-            employeeId: resolved.employeeId,
-            employeeName: ctx.empNames.get(resolved.employeeId) || u.name || resolved.employeeId,
-            department: ctx.empDepartments.get(resolved.employeeId) || 'General',
-            mappedAt: now
-          };
-          mapStmt.run([mapId, uid, resolved.employeeId, JSON.stringify(mObj)]);
-          ctx.existingMappingsByDevUser.set(uid, resolved.employeeId);
-          mappingsAdded++;
+          punchStmt.free();
+          unmappedStmt.free();
+          punchDb.run('COMMIT');
+          savePunchLogsDb();
+        } catch (chunkErr: any) {
+          try { punchDb.run('ROLLBACK'); } catch {}
+          failedRecords += chunk.length;
+          recordSystemError('zkPoller', `Batch commit failure for ${resolvedDevName}: ${chunkErr?.message || chunkErr}`);
         }
       }
-      mapStmt.free();
-    }
 
-    // 2. Process & store incoming attendance punches cleanly (sorted chronologically so first punch wins inside dedupe window)
-    const punchStmt = db.prepare(`
-      INSERT OR IGNORE INTO attendance_punches (id, employee_id, punch_datetime, device_id, source, data, created_at)
-      VALUES (?, ?, ?, ?, ?, ?, ?)
-    `);
-    const unmappedStmt = db.prepare(`
-      INSERT OR IGNORE INTO zk_unmapped_punches (id, data, created_at)
-      VALUES (?, ?, ?)
-    `);
-
-    const sortedIncoming = [...params.punches]
-      .map((raw) => ({ raw, dt: normalizeZkDateTime(raw.punchDateTime) }))
-      .filter((x): x is { raw: ZkRawPunch; dt: string } => Boolean(x.dt && String(x.raw.deviceUserId || '').trim()))
-      .sort((a, b) => a.dt.localeCompare(b.dt));
-
-    const mergeWindowMs = Math.max(0, ctx.duplicateMergeMinutes) * 60 * 1000;
-    const candidatePunches: any[] = [];
-    const candidateMsByEmp = new Map<string, number[]>();
-
-    for (const { raw, dt } of sortedIncoming) {
-      const rawUid = String(raw.deviceUserId || '').trim();
-
-      const resolved = resolveEmployeeForDeviceUser(ctx, rawUid);
-      if (resolved.isInactive) {
-        inactiveSkipped++;
-        continue;
-      }
-
-      if (!resolved.employeeId || !resolved.isActive) {
-        const unmappedKey = `${rawUid}|${dt}`;
-        if (!ctx.existingUnmappedKeys.has(unmappedKey)) {
-          const txId = `${resolvedDevId}_${rawUid}_${dt.replace(/[:.-]/g, '')}`;
-          const uId = `unmapped_${txId.replace(/[^a-zA-Z0-9_-]/g, '_')}`;
-          const uObj = {
-            id: uId,
-            deviceId: resolvedDevId,
-            deviceName: resolvedDevName,
-            deviceIP: resolvedDevIp,
-            deviceUserId: rawUid,
-            punchDateTime: dt,
-            transactionId: txId,
-            status: 'pending'
-          };
-          unmappedStmt.run([uId, JSON.stringify(uObj), now]);
-          ctx.existingUnmappedKeys.add(unmappedKey);
-          unmappedCount++;
-        } else {
-          duplicates++;
+      // Compute authoritative total stored records in PunchLogs.db
+      let totalInDatabase = 0;
+      try {
+        const cntRes = punchDb.exec('SELECT COUNT(*) FROM punch_logs');
+        if (cntRes.length > 0 && cntRes[0].values.length > 0) {
+          totalInDatabase = Number(cntRes[0].values[0][0] || 0);
         }
-        continue;
+      } catch {}
+
+      const connectionStatus: 'Connected' | 'Not Connected' =
+        params.deviceStatus === 'offline' ? 'Not Connected' : 'Connected';
+
+      let syncStatus: 'Successful' | 'Partial' | 'Failed' | 'Not Connected' = 'Successful';
+      if (connectionStatus === 'Not Connected' && (params.punches?.length || 0) === 0) {
+        syncStatus = 'Not Connected';
+      } else if (params.status === 'Failed' || (failedRecords > 0 && newRecords + duplicates === 0)) {
+        syncStatus = 'Failed';
+      } else if (params.status === 'Partial' || failedRecords > 0) {
+        syncStatus = 'Partial';
+      } else {
+        syncStatus = 'Successful';
       }
 
-      const empId = resolved.employeeId;
-      const jDate = ctx.empJoiningDates.get(empId);
-      if (jDate && dt.slice(0, 10) < jDate) {
-        beforeJoiningSkipped++;
-        continue;
-      }
+      const isFailure = syncStatus === 'Failed' || syncStatus === 'Not Connected';
 
-      const empTimeKey = `${empId}|${dt}`;
-      const pId = `zk_${empId}_${dt.replace(/[:.-]/g, '')}`;
-      if (ctx.existingPunchEmpTimes.has(empTimeKey) || ctx.existingPunchIds.has(pId)) {
-        duplicates++;
-        continue;
-      }
+      const measuredLatency =
+        typeof params.latencyMs === 'number' && params.latencyMs >= 0
+          ? params.latencyMs
+          : typeof params.durationMs === 'number' && params.durationMs >= 0
+            ? params.durationMs
+            : undefined;
 
-      // Collapse punches inside duplicate merge window to the first punch
-      const tsMs = parseWallClockMs(dt);
-      if (mergeWindowMs > 0 && !isNaN(tsMs)) {
-        const storedList = ctx.existingPunchMsByEmp.get(empId) || [];
-        const batchList = candidateMsByEmp.get(empId) || [];
-        const nearStored = storedList.some(prevMs => Math.abs(tsMs - prevMs) <= mergeWindowMs);
-        const nearBatch = batchList.some(prevMs => Math.abs(tsMs - prevMs) <= mergeWindowMs);
-        if (nearStored || nearBatch) {
-          duplicates++;
-          continue;
-        }
-        batchList.push(tsMs);
-        candidateMsByEmp.set(empId, batchList);
-      }
+      const summaryMessage =
+        params.errorMessage ||
+        (params.skippedUnchangedCount
+          ? `Count unchanged on terminal (${params.freeSizes?.logCount ?? 0} raw logs) — skipped bulk transfer.`
+          : syncStatus === 'Partial'
+            ? `Synchronization partially completed. ${newRecords} new records inserted, ${duplicates} duplicate records skipped, ${failedRecords} failed.`
+            : syncStatus === 'Not Connected'
+              ? `Device ${resolvedDevName}${resolvedDevIp ? ` (${resolvedDevIp})` : ''} is not connected on LAN.`
+              : syncStatus === 'Failed'
+                ? `Synchronization failed for ${resolvedDevName}. ${newRecords} committed prior to failure.`
+                : `Synchronization completed successfully. ${newRecords} new records inserted and ${duplicates} duplicate records skipped.`);
 
-      const resolvedInOut =
-        resolvedDirection === 'IN'
-          ? 0
-          : resolvedDirection === 'OUT'
-            ? 1
-            : raw.inOutMode;
+      try { db.run('ROLLBACK'); } catch {}
+      db.run('BEGIN TRANSACTION');
 
-      candidatePunches.push({
-        id: pId,
-        employeeId: empId,
-        punchDatetime: dt,
+      const devOverrides = new Map<string, Partial<any>>();
+      const overrideObj: Record<string, any> = {
+        status: params.deviceStatus || 'online',
+        connectionStatus,
+        lastSyncStatus: syncStatus,
+        lastProtocolUsed: params.protocolUsed || params.mode || undefined,
+        lastConnection: params.deviceStatus === 'offline' ? undefined : now,
+        lastSync: isFailure ? undefined : now,
+        lastSuccessfulSync: isFailure ? undefined : now,
+        lastFullReadAt: params.fullReadPerformed && !isFailure ? now : undefined,
+        lastPollAttemptAt: now,
+        lastLatencyMs: measuredLatency,
+        lastProbeAt: now,
+        lastError: isFailure ? (params.errorMessage || summaryMessage) : '',
+        ...(!isFailure
+          ? {
+              lastReadRecords: params.skippedUnchangedCount ? 0 : params.punches.length,
+              lastNewRecords: newRecords,
+              lastDuplicatesSkipped: duplicates,
+              lastFailedRecords: failedRecords
+            }
+          : {}),
+        ...(params.freeSizes
+          ? {
+              ...(typeof params.freeSizes.logCount === 'number' && params.freeSizes.logCount >= 0
+                ? {
+                    lastDeviceLogCount: params.freeSizes.logCount,
+                    deviceCapacityLogs: params.freeSizes.logCount
+                  }
+                : {}),
+              ...(params.freeSizes.userCount > 0 ? { deviceCapacityUsers: params.freeSizes.userCount } : {}),
+              ...(typeof params.freeSizes.fpCount === 'number' && params.freeSizes.fpCount > 0
+                ? { fpCount: params.freeSizes.fpCount }
+                : {}),
+              ...(typeof params.freeSizes.faceCount === 'number' && params.freeSizes.faceCount > 0
+                ? { faceCount: params.freeSizes.faceCount, userFaceCount: params.freeSizes.faceCount }
+                : {})
+            }
+          : {})
+      };
+      Object.keys(overrideObj).forEach(k => overrideObj[k] === undefined && delete overrideObj[k]);
+      devOverrides.set(resolvedDevId, overrideObj);
+
+      updateDeviceStatsFromSqlite(db, punchDb, devOverrides);
+      db.run('COMMIT');
+      saveSqliteDb();
+
+      try { punchDb.run('ROLLBACK'); } catch {}
+      punchDb.run('BEGIN TRANSACTION');
+      appendSyncLogToSqlite(punchDb, {
         deviceId: resolvedDevId,
         deviceName: resolvedDevName,
         deviceIP: resolvedDevIp,
-        deviceUserId: rawUid,
-        ...(resolvedInOut !== undefined ? { inOutMode: resolvedInOut } : {}),
-        direction: resolvedDirection,
-        source: 'ZKTeco',
-        syncTime: now,
-        transactionId: pId,
-        location: resolvedDevIp ? `${resolvedDevName} (${resolvedDevIp})` : resolvedDevName,
-        importFormat: 'standard'
+        connectionStatus,
+        status: syncStatus,
+        recordsRead: params.skippedUnchangedCount ? 0 : params.punches.length,
+        newRecords,
+        duplicates,
+        failedRecords,
+        totalInDatabase,
+        durationMs: params.durationMs || 0,
+        unmappedCount,
+        inactiveSkipped,
+        holidayOverlapsSkipped,
+        mode: params.mode || 'ZKT Sync',
+        message: summaryMessage
       });
-    }
+      punchDb.run('COMMIT');
+      savePunchLogsDb();
 
-    // Cross-reference candidate biometric punches against Public Holiday Master DB to prevent holiday overlaps
-    const holidayChecked = validateIncomingPunchesAgainstDb(db, candidatePunches);
-    holidayOverlapsSkipped = holidayChecked.rejectedOverlaps.length;
-
-    for (const pObj of holidayChecked.acceptedPunches) {
-      const empTimeKey = `${pObj.employeeId}|${pObj.punchDatetime}`;
-      if (ctx.existingPunchIds.has(pObj.id) || ctx.existingPunchEmpTimes.has(empTimeKey)) {
-        duplicates++;
-        continue;
+      if (newRecords > 0 || unmappedCount > 0 || mappingsAdded > 0) {
+        broadcastSseEvent('PunchSnapshotUpdated', {
+          action: 'manual_ingest',
+          deviceId: resolvedDevId,
+          deviceName: resolvedDevName,
+          newRecords,
+          duplicates,
+          totalInDatabase,
+          timestamp: now
+        });
       }
-      punchStmt.run([pObj.id, pObj.employeeId, pObj.punchDatetime, resolvedDevId, 'ZKTeco', JSON.stringify(pObj), now]);
-      ctx.existingPunchIds.add(pObj.id);
-      ctx.existingPunchEmpTimes.add(empTimeKey);
-      const tsMs = parseWallClockMs(pObj.punchDatetime);
-      if (!isNaN(tsMs)) {
-        const list = ctx.existingPunchMsByEmp.get(pObj.employeeId) || [];
-        list.push(tsMs);
-        ctx.existingPunchMsByEmp.set(pObj.employeeId, list);
-      }
-      newRecords++;
-    }
 
-    punchStmt.free();
-    unmappedStmt.free();
-
-    const measuredLatency =
-      typeof params.latencyMs === 'number' && params.latencyMs >= 0
-        ? params.latencyMs
-        : typeof params.durationMs === 'number' && params.durationMs >= 0
-          ? params.durationMs
-          : undefined;
-
-    const devOverrides = new Map<string, Partial<any>>();
-    const overrideObj: Record<string, any> = {
-      status: params.deviceStatus || 'online',
-      lastProtocolUsed: params.protocolUsed || params.mode || undefined,
-      lastConnection: params.deviceStatus === 'offline' ? undefined : now,
-      lastSync: params.status === 'Failed' ? undefined : now,
-      lastSuccessfulSync: params.status === 'Failed' ? undefined : now,
-      lastFullReadAt: params.fullReadPerformed && params.status !== 'Failed' ? now : undefined,
-      lastPollAttemptAt: now,
-      lastLatencyMs: measuredLatency,
-      lastProbeAt: now,
-      lastError: params.errorMessage || '',
-      ...(params.status !== 'Failed'
-        ? {
-            lastReadRecords: params.skippedUnchangedCount ? 0 : params.punches.length,
-            lastNewRecords: newRecords
-          }
-        : {}),
-      ...(params.freeSizes
-        ? {
-            ...(typeof params.freeSizes.logCount === 'number' && params.freeSizes.logCount >= 0
-              ? {
-                  lastDeviceLogCount: params.freeSizes.logCount,
-                  deviceCapacityLogs: params.freeSizes.logCount
-                }
-              : {}),
-            ...(params.freeSizes.userCount > 0 ? { deviceCapacityUsers: params.freeSizes.userCount } : {}),
-            ...(typeof params.freeSizes.fpCount === 'number' && params.freeSizes.fpCount > 0
-              ? { fpCount: params.freeSizes.fpCount }
-              : {}),
-            ...(typeof params.freeSizes.faceCount === 'number' && params.freeSizes.faceCount > 0
-              ? { faceCount: params.freeSizes.faceCount, userFaceCount: params.freeSizes.faceCount }
-              : {})
-          }
-        : {})
-    };
-    Object.keys(overrideObj).forEach(k => overrideObj[k] === undefined && delete overrideObj[k]);
-    devOverrides.set(resolvedDevId, overrideObj);
-
-    updateDeviceStatsFromSqlite(db, devOverrides);
-
-    appendSyncLogToSqlite(db, {
-      deviceId: resolvedDevId,
-      deviceName: resolvedDevName,
-      status: params.status || 'Success',
-      recordsRead: params.skippedUnchangedCount ? 0 : params.punches.length,
-      newRecords,
-      duplicates,
-      errors: params.status === 'Failed' ? 1 : 0,
-      durationMs: params.durationMs || 0,
-      unmappedCount,
-      inactiveSkipped,
-      holidayOverlapsSkipped,
-      mode: params.mode || 'ZKT Sync',
-      message:
-        params.errorMessage ||
-        (params.skippedUnchangedCount
-          ? `Count unchanged on terminal (${params.freeSizes?.logCount ?? 0} raw logs) — skipped bulk transfer`
-          : `Processed ${params.punches.length} logs (${newRecords} new stored, ${duplicates} skipped${holidayOverlapsSkipped > 0 ? `, ${holidayOverlapsSkipped} holiday overlaps prevented` : ''})`)
-    });
-
-    db.run('COMMIT');
-    saveSqliteDb();
-
-    if (newRecords > 0 || unmappedCount > 0 || mappingsAdded > 0) {
-      broadcastSseEvent('PunchSnapshotUpdated', {
-        action: 'manual_ingest',
+      return {
+        success: !isFailure,
         deviceId: resolvedDevId,
         deviceName: resolvedDevName,
+        deviceIP: resolvedDevIp,
+        connectionStatus,
+        syncStatus,
+        status: syncStatus,
+        recordsRead: params.punches.length,
+        totalRetrieved: params.punches.length,
         newRecords,
-        timestamp: now
-      });
-    }
-
-    return {
-      success: params.status !== 'Failed',
-      deviceId: resolvedDevId,
-      deviceName: resolvedDevName,
-      recordsRead: params.punches.length,
-      newRecords,
-      duplicates,
-      unmappedCount,
-      inactiveSkipped,
-      beforeJoiningSkipped,
-      holidayOverlapsSkipped,
-      mappingsAdded
-    };
-  });
+        duplicates,
+        failedRecords,
+        totalInDatabase,
+        unmappedCount,
+        inactiveSkipped,
+        beforeJoiningSkipped,
+        holidayOverlapsSkipped,
+        mappingsAdded,
+        durationMs: params.durationMs || 0,
+        punchDbPath: getPunchLogsDbPath(),
+        message: summaryMessage
+      };
+    })
+  );
 }
 
 export function getWatchFolderPath(): string {
@@ -1292,7 +1627,6 @@ export async function pollSingleZkDeviceToSqlite(
   mode = 'Manual Poll',
   options?: { fullRead?: boolean }
 ) {
-  const startTime = Date.now();
   const db = await getSqliteDb();
   let targetDev: any = null;
 
@@ -1316,118 +1650,137 @@ export async function pollSingleZkDeviceToSqlite(
       success: false,
       deviceId: deviceIdOrIp,
       deviceName: deviceIdOrIp,
+      deviceIP: '',
+      connectionStatus: 'Not Connected' as const,
+      syncStatus: 'Not Connected' as const,
       recordsRead: 0,
       newRecords: 0,
       duplicates: 0,
-      error: 'Device not found in SQLite zk_devices'
+      failedRecords: 0,
+      totalInDatabase: 0,
+      punchDbPath: getPunchLogsDbPath(),
+      error: 'Device not found in Database.db zk_devices'
     };
   }
 
-  const protocolMode = targetDev.protocolMode || 'Auto';
+  return runWithDeviceMutex(targetDev.id, async () => {
+    const startTime = Date.now();
+    const protocolMode = targetDev.protocolMode || 'Auto';
 
-  if (targetDev.ip === 'USB/File' || targetDev.ip === 'Local Disk (E:)' || protocolMode === 'USB-Disk') {
-    const diskFiles = scanLocalDiskAttlogFiles();
-    const allPunches = diskFiles.flatMap(f => f.punches);
-    const res = await ingestZkPunchesToSqlite({
+    if (targetDev.ip === 'USB/File' || targetDev.ip === 'Local Disk (E:)' || protocolMode === 'USB-Disk') {
+      const diskFiles = scanLocalDiskAttlogFiles();
+      const allPunches = diskFiles.flatMap(f => f.punches);
+      const res = await ingestZkPunchesToSqlite({
+        deviceId: targetDev.id,
+        deviceName: targetDev.name,
+        deviceIP: targetDev.ip,
+        direction: targetDev.direction || 'AUTO',
+        protocolUsed: 'USB/WatchFolder',
+        punches: allPunches,
+        durationMs: Date.now() - startTime,
+        mode: `${mode} (Disk/Watch Scan)`,
+        deviceStatus: 'online',
+        fullReadPerformed: true,
+        status: 'Successful'
+      });
+      return {
+        ...res,
+        reachable: true,
+        message: `Synchronization completed successfully. ${res.newRecords} new records inserted and ${res.duplicates} duplicate records skipped.`
+      };
+    }
+
+    if (targetDev.ip === 'ADMS Push' || protocolMode === 'ADMS') {
+      const recon = await reconcileSystemDataInSqlite();
+      return {
+        success: true,
+        deviceId: targetDev.id,
+        deviceName: targetDev.name,
+        deviceIP: targetDev.ip,
+        connectionStatus: 'Connected' as const,
+        syncStatus: 'Successful' as const,
+        recordsRead: 0,
+        newRecords: recon.punchesAdded,
+        duplicates: 0,
+        failedRecords: 0,
+        totalInDatabase: recon.totalSystemLogs,
+        punchDbPath: getPunchLogsDbPath(),
+        reachable: true,
+        message: `ADMS Push listener active for ${targetDev.name}; reconciled ${recon.activeEmployees} active employees & ${recon.totalSystemLogs} PunchLogs.db records.`
+      };
+    }
+
+    const lastFullMs = targetDev.lastFullReadAt ? Date.parse(String(targetDev.lastFullReadAt)) : NaN;
+    const needsDailyFullRead = isNaN(lastFullMs) || Date.now() - lastFullMs >= 24 * 60 * 60 * 1000;
+    const isScheduledPoll = mode.toLowerCase().includes('scheduled');
+    // Always download & check DB-level duplicates on direct/manual sync (never rely solely on last count/date)
+    const forceFullRead = Boolean(options?.fullRead) || !isScheduledPoll || needsDailyFullRead;
+    const knownLogCount =
+      typeof targetDev.lastDeviceLogCount === 'number' && targetDev.lastDeviceLogCount >= 0
+        ? targetDev.lastDeviceLogCount
+        : undefined;
+
+    const hw = await fetchZkHardwareData(
+      targetDev.ip,
+      Number(targetDev.port) || 4370,
+      Number(targetDev.commKey) || 0,
+      3500,
+      protocolMode,
+      { knownLogCount, forceFullRead }
+    );
+
+    if (hw.reachable) {
+      const res = await ingestZkPunchesToSqlite({
+        deviceId: targetDev.id,
+        deviceName: targetDev.name,
+        deviceIP: targetDev.ip,
+        serialNumber: hw.serialNumber || targetDev.serialNumber,
+        direction: targetDev.direction || 'AUTO',
+        protocolUsed: hw.protocol,
+        punches: hw.punches,
+        users: hw.users,
+        freeSizes: hw.freeSizes,
+        durationMs: Date.now() - startTime,
+        latencyMs: hw.latencyMs,
+        skippedUnchangedCount: Boolean(hw.skippedUnchangedCount),
+        fullReadPerformed: !hw.skippedUnchangedCount,
+        mode: hw.skippedUnchangedCount ? `${mode} (Count Unchanged)` : `${mode} (${hw.protocol})`,
+        deviceStatus: 'online',
+        status: 'Successful'
+      });
+      return {
+        ...res,
+        reachable: true,
+        skippedUnchangedCount: Boolean(hw.skippedUnchangedCount),
+        deviceLogCount: hw.freeSizes?.logCount ?? knownLogCount,
+        protocol: hw.protocol,
+        latencyMs: hw.latencyMs,
+        attempts: hw.attempts
+      };
+    }
+
+    const failRes = await ingestZkPunchesToSqlite({
       deviceId: targetDev.id,
       deviceName: targetDev.name,
       deviceIP: targetDev.ip,
-      direction: targetDev.direction || 'AUTO',
-      protocolUsed: 'USB/WatchFolder',
-      punches: allPunches,
-      durationMs: Date.now() - startTime,
-      mode: `${mode} (Disk/Watch Scan)`,
-      deviceStatus: 'online',
-      fullReadPerformed: true,
-      status: 'Success'
-    });
-    return { ...res, message: `Scanned local disk/watch folder (${diskFiles.length} files) for ${targetDev.name}: ${res.newRecords} new punches saved to SQLite.` };
-  }
-
-  if (targetDev.ip === 'ADMS Push' || protocolMode === 'ADMS') {
-    const recon = await reconcileSystemDataInSqlite();
-    return {
-      success: true,
-      deviceId: targetDev.id,
-      deviceName: targetDev.name,
-      recordsRead: 0,
-      newRecords: recon.punchesAdded,
-      duplicates: 0,
-      message: `ADMS Push listener active for ${targetDev.name}; reconciled ${recon.activeEmployees} active employees & ${recon.totalSystemLogs} SQLite logs.`
-    };
-  }
-
-  const lastFullMs = targetDev.lastFullReadAt ? Date.parse(String(targetDev.lastFullReadAt)) : NaN;
-  const needsDailyFullRead = isNaN(lastFullMs) || Date.now() - lastFullMs >= 24 * 60 * 60 * 1000;
-  const forceFullRead = Boolean(options?.fullRead) || needsDailyFullRead;
-  const knownLogCount =
-    typeof targetDev.lastDeviceLogCount === 'number' && targetDev.lastDeviceLogCount >= 0
-      ? targetDev.lastDeviceLogCount
-      : undefined;
-
-  const hw = await fetchZkHardwareData(
-    targetDev.ip,
-    Number(targetDev.port) || 4370,
-    Number(targetDev.commKey) || 0,
-    3500,
-    protocolMode,
-    { knownLogCount, forceFullRead }
-  );
-
-  if (hw.reachable) {
-    const res = await ingestZkPunchesToSqlite({
-      deviceId: targetDev.id,
-      deviceName: targetDev.name,
-      deviceIP: targetDev.ip,
-      serialNumber: hw.serialNumber || targetDev.serialNumber,
-      direction: targetDev.direction || 'AUTO',
-      protocolUsed: hw.protocol,
-      punches: hw.punches,
-      users: hw.users,
-      freeSizes: hw.freeSizes,
+      punches: [],
       durationMs: Date.now() - startTime,
       latencyMs: hw.latencyMs,
-      skippedUnchangedCount: Boolean(hw.skippedUnchangedCount),
-      fullReadPerformed: !hw.skippedUnchangedCount,
-      mode: hw.skippedUnchangedCount ? `${mode} (Count Unchanged)` : `${mode} (${hw.protocol})`,
-      deviceStatus: 'online',
-      status: 'Success'
+      mode: `${mode} (Not Connected)`,
+      deviceStatus: 'offline',
+      status: 'Not Connected',
+      errorMessage: hw.error || `TCP/UDP/Web unreachable at ${targetDev.ip}:${targetDev.port || 4370}`
     });
+
     return {
-      ...res,
-      reachable: true,
-      skippedUnchangedCount: Boolean(hw.skippedUnchangedCount),
-      deviceLogCount: hw.freeSizes?.logCount ?? knownLogCount,
-      protocol: hw.protocol,
+      ...failRes,
+      success: false,
+      reachable: false,
       latencyMs: hw.latencyMs,
       attempts: hw.attempts,
-      message: hw.skippedUnchangedCount
-        ? `Checked ${targetDev.name} (${targetDev.ip}): log count unchanged (${hw.freeSizes?.logCount ?? 0} raw), skipped full transfer.`
-        : `Polled ${targetDev.name} (${targetDev.ip}) via ${hw.protocol}: ${res.recordsRead} read, ${res.newRecords} new stored in SQLite, ${res.duplicates} duplicates skipped.`
+      error: hw.error || `Device ${targetDev.name} (${targetDev.ip}:${targetDev.port || 4370}) not connected on current network`
     };
-  }
-
-  const failRes = await ingestZkPunchesToSqlite({
-    deviceId: targetDev.id,
-    deviceName: targetDev.name,
-    deviceIP: targetDev.ip,
-    punches: [],
-    durationMs: Date.now() - startTime,
-    latencyMs: hw.latencyMs,
-    mode: `${mode} (Unreachable)`,
-    deviceStatus: 'offline',
-    status: 'Failed',
-    errorMessage: hw.error || `TCP/UDP/Web unreachable at ${targetDev.ip}:${targetDev.port || 4370}`
   });
-
-  return {
-    ...failRes,
-    success: false,
-    reachable: false,
-    latencyMs: hw.latencyMs,
-    attempts: hw.attempts,
-    error: hw.error || `Device ${targetDev.name} (${targetDev.ip}:${targetDev.port || 4370}) unreachable on current network`
-  };
 }
 
 export async function testAndStoreZkDeviceConnection(params: {
@@ -1764,115 +2117,119 @@ export async function pollAllZkDevicesToSqlite(
 }
 
 export async function getZkPollingSummaryFromSqlite() {
-  return withReadOnlySqliteSnapshot((db) => {
-    let deviceCount = 0;
-    let enabledDeviceCount = 0;
-    let onlineDeviceCount = 0;
-    let punchCount = 0;
-    let activeEmployeeCount = 0;
-    let mappedUserCount = 0;
-    let pendingUnmappedCount = 0;
-    let latestPunchDatetime: string | null = null;
-    let lastSuccessfulSyncLog: any = null;
-    let latestSyncLog: any = null;
-    const latencySamples: number[] = [];
+  return withReadOnlySqliteSnapshot((db) =>
+    withReadOnlyPunchLogsSnapshot((punchDb) => {
+      let deviceCount = 0;
+      let enabledDeviceCount = 0;
+      let onlineDeviceCount = 0;
+      let punchCount = 0;
+      let activeEmployeeCount = 0;
+      let mappedUserCount = 0;
+      let pendingUnmappedCount = 0;
+      let latestPunchDatetime: string | null = null;
+      let lastSuccessfulSyncLog: any = null;
+      let latestSyncLog: any = null;
+      const latencySamples: number[] = [];
 
-  try {
-    const devRes = db.exec('SELECT data FROM zk_devices');
-    if (devRes.length > 0) {
-      deviceCount = devRes[0].values.length;
-      for (const r of devRes[0].values) {
-        try {
-          const d = JSON.parse(String(r[0]));
-          if (d.enabled !== false) enabledDeviceCount++;
-          if (d.status === 'online') onlineDeviceCount++;
-          if (typeof d.lastLatencyMs === 'number' && d.lastLatencyMs >= 0) {
-            latencySamples.push(d.lastLatencyMs);
+      try {
+        const devRes = db.exec('SELECT data FROM zk_devices');
+        if (devRes.length > 0) {
+          deviceCount = devRes[0].values.length;
+          for (const r of devRes[0].values) {
+            try {
+              const d = JSON.parse(String(r[0]));
+              if (d.enabled !== false) enabledDeviceCount++;
+              if (d.status === 'online') onlineDeviceCount++;
+              if (typeof d.lastLatencyMs === 'number' && d.lastLatencyMs >= 0) {
+                latencySamples.push(d.lastLatencyMs);
+              }
+            } catch {}
           }
-        } catch {}
-      }
-    }
-  } catch {}
+        }
+      } catch {}
 
-  try {
-    const pRes = db.exec('SELECT COUNT(*), MAX(punch_datetime) FROM attendance_punches');
-    if (pRes.length > 0 && pRes[0].values.length > 0) {
-      punchCount = Number(pRes[0].values[0][0] || 0);
-      latestPunchDatetime = pRes[0].values[0][1] ? String(pRes[0].values[0][1]) : null;
-    }
-  } catch {}
+      try {
+        const pRes = punchDb.exec('SELECT COUNT(*), MAX(punch_datetime) FROM punch_logs');
+        if (pRes.length > 0 && pRes[0].values.length > 0) {
+          punchCount = Number(pRes[0].values[0][0] || 0);
+          latestPunchDatetime = pRes[0].values[0][1] ? String(pRes[0].values[0][1]) : null;
+        }
+      } catch {}
 
-  try {
-    const eRes = db.exec("SELECT COUNT(*) FROM employees WHERE status IS NULL OR status = '' OR LOWER(status) = 'active'");
-    if (eRes.length > 0 && eRes[0].values.length > 0) {
-      activeEmployeeCount = Number(eRes[0].values[0][0] || 0);
-    }
-  } catch {}
+      try {
+        const eRes = db.exec("SELECT COUNT(*) FROM employees WHERE status IS NULL OR status = '' OR LOWER(status) = 'active'");
+        if (eRes.length > 0 && eRes[0].values.length > 0) {
+          activeEmployeeCount = Number(eRes[0].values[0][0] || 0);
+        }
+      } catch {}
 
-  try {
-    const mRes = db.exec('SELECT COUNT(*) FROM zk_user_mappings');
-    if (mRes.length > 0 && mRes[0].values.length > 0) {
-      mappedUserCount = Number(mRes[0].values[0][0] || 0);
-    }
-  } catch {}
+      try {
+        const mRes = db.exec('SELECT COUNT(*) FROM zk_user_mappings');
+        if (mRes.length > 0 && mRes[0].values.length > 0) {
+          mappedUserCount = Number(mRes[0].values[0][0] || 0);
+        }
+      } catch {}
 
-  try {
-    const uRes = db.exec('SELECT data FROM zk_unmapped_punches');
-    if (uRes.length > 0) {
-      for (const r of uRes[0].values) {
-        try {
-          const u = JSON.parse(String(r[0]));
-          if (!u.status || u.status === 'pending') pendingUnmappedCount++;
-        } catch {}
-      }
-    }
-  } catch {}
-
-  try {
-    const logRes = db.exec('SELECT data FROM zk_sync_logs ORDER BY created_at DESC LIMIT 100');
-    if (logRes.length > 0) {
-      for (const r of logRes[0].values) {
-        try {
-          const log = JSON.parse(String(r[0]));
-          if (!latestSyncLog) latestSyncLog = log;
-          if (!lastSuccessfulSyncLog && log.status === 'Success') {
-            lastSuccessfulSyncLog = log;
+      try {
+        const uRes = punchDb.exec('SELECT data FROM zk_unmapped_punches');
+        if (uRes.length > 0) {
+          for (const r of uRes[0].values) {
+            try {
+              const u = JSON.parse(String(r[0]));
+              if (!u.status || u.status === 'pending') pendingUnmappedCount++;
+            } catch {}
           }
-          if (latestSyncLog && lastSuccessfulSyncLog) break;
-        } catch {}
-      }
-    }
-  } catch {}
+        }
+      } catch {}
 
-  const averageLatencyMs = latencySamples.length > 0
-    ? Math.round(latencySamples.reduce((a, b) => a + b, 0) / latencySamples.length)
-    : (typeof lastSuccessfulSyncLog?.durationMs === 'number' ? lastSuccessfulSyncLog.durationMs : null);
+      try {
+        const logRes = punchDb.exec('SELECT data FROM zk_sync_logs ORDER BY created_at DESC LIMIT 100');
+        if (logRes.length > 0) {
+          for (const r of logRes[0].values) {
+            try {
+              const log = JSON.parse(String(r[0]));
+              if (!latestSyncLog) latestSyncLog = log;
+              if (!lastSuccessfulSyncLog && (log.status === 'Successful' || log.status === 'Success')) {
+                lastSuccessfulSyncLog = log;
+              }
+              if (latestSyncLog && lastSuccessfulSyncLog) break;
+            } catch {}
+          }
+        }
+      } catch {}
 
-  const lastReferenceMs = zkPollingState.lastPollAt
-    ? Date.parse(zkPollingState.lastPollAt)
-    : (latestSyncLog?.timestamp ? Date.parse(String(latestSyncLog.timestamp)) : NaN);
-  const nextPollAt = zkPollingState.enabled && !isNaN(lastReferenceMs)
-    ? new Date(lastReferenceMs + Math.max(1, zkPollingState.intervalMinutes) * 60 * 1000).toISOString()
-    : null;
+      const averageLatencyMs = latencySamples.length > 0
+        ? Math.round(latencySamples.reduce((a, b) => a + b, 0) / latencySamples.length)
+        : (typeof lastSuccessfulSyncLog?.durationMs === 'number' ? lastSuccessfulSyncLog.durationMs : null);
 
-  return {
-    ...zkPollingState,
-    nextPollAt,
-    dbPath: getSqliteDbPath(),
-    watchFolderPath: getWatchFolderPath(),
-    deviceCount,
-    enabledDeviceCount,
-    onlineDeviceCount,
-    punchCount,
-    activeEmployeeCount,
-    mappedUserCount,
-    pendingUnmappedCount,
-    latestPunchDatetime,
-    lastSuccessfulSyncLog,
-    latestSyncLog,
-    averageLatencyMs
-  };
-  });
+      const lastReferenceMs = zkPollingState.lastPollAt
+        ? Date.parse(zkPollingState.lastPollAt)
+        : (latestSyncLog?.timestamp ? Date.parse(String(latestSyncLog.timestamp)) : NaN);
+      const nextPollAt = zkPollingState.enabled && !isNaN(lastReferenceMs)
+        ? new Date(lastReferenceMs + Math.max(1, zkPollingState.intervalMinutes) * 60 * 1000).toISOString()
+        : null;
+
+      return {
+        ...zkPollingState,
+        nextPollAt,
+        dbPath: getSqliteDbPath(),
+        punchDbPath: getPunchLogsDbPath(),
+        watchFolderPath: getWatchFolderPath(),
+        deviceCount,
+        enabledDeviceCount,
+        onlineDeviceCount,
+        punchCount,
+        totalInDatabase: punchCount,
+        activeEmployeeCount,
+        mappedUserCount,
+        pendingUnmappedCount,
+        latestPunchDatetime,
+        lastSuccessfulSyncLog,
+        latestSyncLog,
+        averageLatencyMs
+      };
+    })
+  );
 }
 
 export const VERIFIED_ZK_FLEET = [
@@ -1951,247 +2308,282 @@ export const VERIFIED_ZK_FLEET = [
 ] as const;
 
 export async function replaceWithVerifiedZkFleetInSqlite() {
-  return withSqliteWriteLock(async () => {
-    const db = await getSqliteDb();
-    const now = new Date().toISOString();
+  return withSqliteWriteLock(() =>
+    withPunchLogsWriteLock(async () => {
+      const db = await getSqliteDb();
+      const punchDb = await getPunchLogsDb();
+      const now = new Date().toISOString();
 
-    const existingMap = new Map<string, any>();
-    let removedCount = 0;
+      const existingMap = new Map<string, any>();
+      let removedCount = 0;
 
-    try {
-      const devRes = db.exec('SELECT id, data FROM zk_devices');
-      if (devRes.length > 0) {
-        for (const r of devRes[0].values) {
-          const id = String(r[0]);
-          let d: any = {};
-          try { d = JSON.parse(String(r[1] || '{}')); } catch {}
-          existingMap.set(id, d);
-        }
-      }
-    } catch {}
-
-    const verifiedIds = new Set<string>(VERIFIED_ZK_FLEET.map(v => v.id));
-
-    try { db.run('ROLLBACK'); } catch {}
-    db.run('BEGIN TRANSACTION');
-
-    // 1. Migrate legacy ID dev_office_192_168_13_7 -> dev_office_192_168_13_103 in punches & logs
-    try {
-      const pRes = db.exec("SELECT id, data FROM attendance_punches WHERE device_id = 'dev_office_192_168_13_7'");
-      if (pRes.length > 0) {
-        const upPunch = db.prepare("UPDATE attendance_punches SET device_id = ?, data = ? WHERE id = ?");
-        for (const r of pRes[0].values) {
-          const pId = String(r[0]);
-          let pObj: any = {};
-          try { pObj = JSON.parse(String(r[1] || '{}')); } catch {}
-          pObj.deviceId = 'dev_office_192_168_13_103';
-          pObj.deviceName = 'ISTS Office';
-          pObj.deviceIP = '192.168.13.103';
-          upPunch.run(['dev_office_192_168_13_103', JSON.stringify(pObj), pId]);
-        }
-        upPunch.free();
-      }
-    } catch {}
-
-    try {
-      const lRes = db.exec('SELECT id, data FROM zk_sync_logs');
-      if (lRes.length > 0) {
-        const upLog = db.prepare('UPDATE zk_sync_logs SET data = ? WHERE id = ?');
-        for (const r of lRes[0].values) {
-          const lId = String(r[0]);
-          let lObj: any = {};
-          try { lObj = JSON.parse(String(r[1] || '{}')); } catch {}
-          let dirty = false;
-          if (lObj.deviceId === 'dev_office_192_168_13_7') {
-            lObj.deviceId = 'dev_office_192_168_13_103';
-            lObj.deviceName = 'ISTS Office';
-            dirty = true;
-          } else if (lObj.deviceName === 'Office Device') {
-            lObj.deviceName = 'ISTS Office';
-            dirty = true;
-          } else if (lObj.deviceName === 'Main Device') {
-            lObj.deviceName = 'Time Office 2';
-            dirty = true;
-          } else if (lObj.deviceName === 'Factory Device') {
-            lObj.deviceName = 'Time Office 1';
-            dirty = true;
-          }
-          if (dirty) {
-            upLog.run([JSON.stringify(lObj), lId]);
+      try {
+        const devRes = db.exec('SELECT id, data FROM zk_devices');
+        if (devRes.length > 0) {
+          for (const r of devRes[0].values) {
+            const id = String(r[0]);
+            let d: any = {};
+            try { d = JSON.parse(String(r[1] || '{}')); } catch {}
+            existingMap.set(id, d);
           }
         }
-        upLog.free();
-      }
-    } catch {}
+      } catch {}
 
-    try {
-      const uRes = db.exec('SELECT id, data FROM zk_unmapped_punches');
-      if (uRes.length > 0) {
-        const upUnmapped = db.prepare('UPDATE zk_unmapped_punches SET data = ? WHERE id = ?');
-        for (const r of uRes[0].values) {
-          const uId = String(r[0]);
-          let uObj: any = {};
-          try { uObj = JSON.parse(String(r[1] || '{}')); } catch {}
-          if (uObj.deviceId === 'dev_office_192_168_13_7') {
-            uObj.deviceId = 'dev_office_192_168_13_103';
-            uObj.deviceName = 'ISTS Office';
-            uObj.deviceIP = '192.168.13.103';
-            upUnmapped.run([JSON.stringify(uObj), uId]);
+      const verifiedIds = new Set<string>(VERIFIED_ZK_FLEET.map(v => v.id));
+
+      try { db.run('ROLLBACK'); } catch {}
+      try { punchDb.run('ROLLBACK'); } catch {}
+      db.run('BEGIN TRANSACTION');
+      punchDb.run('BEGIN TRANSACTION');
+
+      // 1. Migrate legacy ID dev_office_192_168_13_7 -> dev_office_192_168_13_103 inside PunchLogs.db
+      try {
+        const pRes = punchDb.exec("SELECT id, raw_data FROM punch_logs WHERE device_id = 'dev_office_192_168_13_7'");
+        if (pRes.length > 0) {
+          const upPunch = punchDb.prepare(
+            "UPDATE punch_logs SET device_id = ?, device_name = ?, device_ip = ?, raw_data = ? WHERE id = ?"
+          );
+          for (const r of pRes[0].values) {
+            const pId = String(r[0]);
+            let pObj: any = {};
+            try { pObj = JSON.parse(String(r[1] || '{}')); } catch {}
+            pObj.deviceId = 'dev_office_192_168_13_103';
+            pObj.deviceName = 'ISTS Office';
+            pObj.deviceIP = '192.168.13.103';
+            upPunch.run(['dev_office_192_168_13_103', 'ISTS Office', '192.168.13.103', JSON.stringify(pObj), pId]);
           }
+          upPunch.free();
         }
-        upUnmapped.free();
+      } catch {}
+
+      try {
+        const lRes = punchDb.exec('SELECT id, data FROM zk_sync_logs');
+        if (lRes.length > 0) {
+          const upLog = punchDb.prepare('UPDATE zk_sync_logs SET data = ? WHERE id = ?');
+          for (const r of lRes[0].values) {
+            const lId = String(r[0]);
+            let lObj: any = {};
+            try { lObj = JSON.parse(String(r[1] || '{}')); } catch {}
+            let dirty = false;
+            if (lObj.deviceId === 'dev_office_192_168_13_7') {
+              lObj.deviceId = 'dev_office_192_168_13_103';
+              lObj.deviceName = 'ISTS Office';
+              dirty = true;
+            } else if (lObj.deviceName === 'Office Device') {
+              lObj.deviceName = 'ISTS Office';
+              dirty = true;
+            } else if (lObj.deviceName === 'Main Device') {
+              lObj.deviceName = 'Time Office 2';
+              dirty = true;
+            } else if (lObj.deviceName === 'Factory Device') {
+              lObj.deviceName = 'Time Office 1';
+              dirty = true;
+            }
+            if (dirty) {
+              upLog.run([JSON.stringify(lObj), lId]);
+            }
+          }
+          upLog.free();
+        }
+      } catch {}
+
+      try {
+        const uRes = punchDb.exec('SELECT id, data FROM zk_unmapped_punches');
+        if (uRes.length > 0) {
+          const upUnmapped = punchDb.prepare('UPDATE zk_unmapped_punches SET device_id = ?, data = ? WHERE id = ?');
+          for (const r of uRes[0].values) {
+            const uId = String(r[0]);
+            let uObj: any = {};
+            try { uObj = JSON.parse(String(r[1] || '{}')); } catch {}
+            if (uObj.deviceId === 'dev_office_192_168_13_7') {
+              uObj.deviceId = 'dev_office_192_168_13_103';
+              uObj.deviceName = 'ISTS Office';
+              uObj.deviceIP = '192.168.13.103';
+              upUnmapped.run(['dev_office_192_168_13_103', JSON.stringify(uObj), uId]);
+            }
+          }
+          upUnmapped.free();
+        }
+      } catch {}
+
+      // 2. Remove all previous / unverified device rows
+      const delStmt = db.prepare('DELETE FROM zk_devices WHERE id = ?');
+      for (const oldId of existingMap.keys()) {
+        if (!verifiedIds.has(oldId)) {
+          delStmt.run([oldId]);
+          removedCount++;
+        }
       }
-    } catch {}
+      delStmt.free();
 
-    // 2. Remove all previous / unverified device rows
-    const delStmt = db.prepare('DELETE FROM zk_devices WHERE id = ?');
-    for (const oldId of existingMap.keys()) {
-      if (!verifiedIds.has(oldId)) {
-        delStmt.run([oldId]);
-        removedCount++;
+      // 3. Upsert the 3 verified devices with exact hardware parameters
+      const upsertDev = db.prepare(`
+        INSERT INTO zk_devices (id, data, updated_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          data=excluded.data,
+          updated_at=excluded.updated_at
+      `);
+
+      const legacyOffice = existingMap.get('dev_office_192_168_13_7');
+      for (const spec of VERIFIED_ZK_FLEET) {
+        const prev =
+          existingMap.get(spec.id) ||
+          (spec.id === 'dev_office_192_168_13_103' ? legacyOffice : undefined) ||
+          {};
+        const merged = {
+          status: prev.status || 'online',
+          lastConnection: prev.lastConnection || now,
+          lastSync: prev.lastSync || now,
+          lastSuccessfulSync: prev.lastSuccessfulSync,
+          lastLatencyMs: prev.lastLatencyMs,
+          lastProbeAt: prev.lastProbeAt,
+          lastProtocolUsed: prev.lastProtocolUsed || 'TCP-4370 (Ethernet)',
+          lastError: prev.lastError || '',
+          ...spec
+        };
+        upsertDev.run([spec.id, JSON.stringify(merged), now]);
       }
-    }
-    delStmt.free();
+      upsertDev.free();
 
-    // 3. Upsert the 3 verified devices with exact hardware parameters
-    const upsertDev = db.prepare(`
-      INSERT INTO zk_devices (id, data, updated_at)
-      VALUES (?, ?, ?)
-      ON CONFLICT(id) DO UPDATE SET
-        data=excluded.data,
-        updated_at=excluded.updated_at
-    `);
+      const stats = updateDeviceStatsFromSqlite(db, punchDb);
+      punchDb.run('COMMIT');
+      db.run('COMMIT');
+      savePunchLogsDb();
+      saveSqliteDb();
 
-    const legacyOffice = existingMap.get('dev_office_192_168_13_7');
-    for (const spec of VERIFIED_ZK_FLEET) {
-      const prev =
-        existingMap.get(spec.id) ||
-        (spec.id === 'dev_office_192_168_13_103' ? legacyOffice : undefined) ||
-        {};
-      const merged = {
-        status: prev.status || 'online',
-        lastConnection: prev.lastConnection || now,
-        lastSync: prev.lastSync || now,
-        lastSuccessfulSync: prev.lastSuccessfulSync,
-        lastLatencyMs: prev.lastLatencyMs,
-        lastProbeAt: prev.lastProbeAt,
-        lastProtocolUsed: prev.lastProtocolUsed || 'TCP-4370 (Ethernet)',
-        lastError: prev.lastError || '',
-        ...spec
+      const outRes = db.exec('SELECT data FROM zk_devices');
+      const devices = outRes.length > 0
+        ? outRes[0].values.map((v: any[]) => {
+            try { return JSON.parse(String(v[0])); } catch { return null; }
+          }).filter(Boolean)
+        : [];
+
+      return {
+        success: true,
+        removedCount,
+        deviceCount: devices.length,
+        devices,
+        totalSystemLogs: stats.totalSystemLogs,
+        activeEmployees: stats.activeEmpCount,
+        database: 'SQLite',
+        dbPath: getSqliteDbPath(),
+        punchDbPath: getPunchLogsDbPath()
       };
-      upsertDev.run([spec.id, JSON.stringify(merged), now]);
-    }
-    upsertDev.free();
-
-    const stats = updateDeviceStatsFromSqlite(db);
-    db.run('COMMIT');
-    saveSqliteDb();
-
-    const outRes = db.exec('SELECT data FROM zk_devices');
-    const devices = outRes.length > 0
-      ? outRes[0].values.map((v: any[]) => {
-          try { return JSON.parse(String(v[0])); } catch { return null; }
-        }).filter(Boolean)
-      : [];
-
-    return {
-      success: true,
-      removedCount,
-      deviceCount: devices.length,
-      devices,
-      totalSystemLogs: stats.totalSystemLogs,
-      activeEmployees: stats.activeEmpCount,
-      database: 'SQLite',
-      dbPath: getSqliteDbPath()
-    };
-  });
+    })
+  );
 }
 
 export async function readStoredPunchesFromSqlite(options: { deviceId?: string; limit?: number } = {}) {
-  const db = await getSqliteDb();
   const limit = Math.max(1, Math.min(1000, Number(options.limit) || 100));
   const filterDevId = String(options.deviceId || '').trim();
 
-  let totalForQuery = 0;
-  let totalAll = 0;
-  const punches: any[] = [];
+  return withReadOnlyPunchLogsSnapshot((punchDb) => {
+    let totalForQuery = 0;
+    let totalAll = 0;
+    const punches: any[] = [];
 
-  try {
-    const totRes = db.exec('SELECT COUNT(*) FROM attendance_punches');
-    if (totRes.length > 0 && totRes[0].values.length > 0) {
-      totalAll = Number(totRes[0].values[0][0] || 0);
+    try {
+      const totRes = punchDb.exec('SELECT COUNT(*) FROM punch_logs');
+      if (totRes.length > 0 && totRes[0].values.length > 0) {
+        totalAll = Number(totRes[0].values[0][0] || 0);
+      }
+
+      if (filterDevId) {
+        const cStmt = punchDb.prepare('SELECT COUNT(*) FROM punch_logs WHERE device_id = ?');
+        cStmt.bind([filterDevId]);
+        if (cStmt.step()) {
+          totalForQuery = Number(cStmt.get()[0] || 0);
+        }
+        cStmt.free();
+
+        const qStmt = punchDb.prepare(
+          `SELECT id, employee_id, employee_no, employee_name, department, punch_datetime, device_id, device_name, device_ip, verify_code, work_code, in_out_mode, direction, source, mapping_status, raw_data
+           FROM punch_logs WHERE device_id = ? ORDER BY punch_datetime DESC LIMIT ?`
+        );
+        qStmt.bind([filterDevId, limit]);
+        while (qStmt.step()) {
+          const row = qStmt.get();
+          let parsed: any = {};
+          try { parsed = JSON.parse(String(row[15] || '{}')); } catch {}
+          punches.push({
+            ...parsed,
+            id: String(parsed.id || row[0] || ''),
+            employeeId: String(row[1] || parsed.employeeId || row[2] || ''),
+            employeeNo: String(row[2] || parsed.employeeNo || ''),
+            employeeName: String(row[3] || parsed.employeeName || ''),
+            department: String(row[4] || parsed.department || ''),
+            punchDatetime: String(row[5] || parsed.punchDatetime || ''),
+            deviceId: String(row[6] || parsed.deviceId || ''),
+            deviceName: String(row[7] || parsed.deviceName || ''),
+            deviceIP: String(row[8] || parsed.deviceIP || ''),
+            verifyCode: Number(row[9] ?? parsed.verifyCode ?? 0),
+            workCode: Number(row[10] ?? parsed.workCode ?? 0),
+            inOutMode: Number(row[11] ?? parsed.inOutMode ?? 0),
+            direction: String(row[12] || parsed.direction || 'AUTO'),
+            source: String(row[13] || parsed.source || 'ZKTeco'),
+            mappingStatus: String(row[14] || parsed.mappingStatus || 'mapped')
+          });
+        }
+        qStmt.free();
+      } else {
+        totalForQuery = totalAll;
+        const qStmt = punchDb.prepare(
+          `SELECT id, employee_id, employee_no, employee_name, department, punch_datetime, device_id, device_name, device_ip, verify_code, work_code, in_out_mode, direction, source, mapping_status, raw_data
+           FROM punch_logs ORDER BY punch_datetime DESC LIMIT ?`
+        );
+        qStmt.bind([limit]);
+        while (qStmt.step()) {
+          const row = qStmt.get();
+          let parsed: any = {};
+          try { parsed = JSON.parse(String(row[15] || '{}')); } catch {}
+          punches.push({
+            ...parsed,
+            id: String(parsed.id || row[0] || ''),
+            employeeId: String(row[1] || parsed.employeeId || row[2] || ''),
+            employeeNo: String(row[2] || parsed.employeeNo || ''),
+            employeeName: String(row[3] || parsed.employeeName || ''),
+            department: String(row[4] || parsed.department || ''),
+            punchDatetime: String(row[5] || parsed.punchDatetime || ''),
+            deviceId: String(row[6] || parsed.deviceId || ''),
+            deviceName: String(row[7] || parsed.deviceName || ''),
+            deviceIP: String(row[8] || parsed.deviceIP || ''),
+            verifyCode: Number(row[9] ?? parsed.verifyCode ?? 0),
+            workCode: Number(row[10] ?? parsed.workCode ?? 0),
+            inOutMode: Number(row[11] ?? parsed.inOutMode ?? 0),
+            direction: String(row[12] || parsed.direction || 'AUTO'),
+            source: String(row[13] || parsed.source || 'ZKTeco'),
+            mappingStatus: String(row[14] || parsed.mappingStatus || 'mapped')
+          });
+        }
+        qStmt.free();
+      }
+    } catch (e: any) {
+      return {
+        success: false,
+        error: e?.message || 'PunchLogs.db read failed',
+        database: 'SQLite (PunchLogs.db)',
+        dbPath: getPunchLogsDbPath(),
+        punchDbPath: getPunchLogsDbPath(),
+        totalAll: 0,
+        totalMatched: 0,
+        punches: []
+      };
     }
 
-    if (filterDevId) {
-      const cStmt = db.prepare('SELECT COUNT(*) FROM attendance_punches WHERE device_id = ?');
-      cStmt.bind([filterDevId]);
-      if (cStmt.step()) {
-        totalForQuery = Number(cStmt.get()[0] || 0);
-      }
-      cStmt.free();
-
-      const qStmt = db.prepare(
-        'SELECT id, employee_id, punch_datetime, device_id, source, data, created_at FROM attendance_punches WHERE device_id = ? ORDER BY punch_datetime DESC LIMIT ?'
-      );
-      qStmt.bind([filterDevId, limit]);
-      while (qStmt.step()) {
-        const row = qStmt.get();
-        let parsed: any = {};
-        try { parsed = JSON.parse(String(row[5] || '{}')); } catch {}
-        punches.push({
-          ...parsed,
-          id: String(parsed.id || row[0] || ''),
-          employeeId: String(parsed.employeeId || row[1] || ''),
-          punchDatetime: String(parsed.punchDatetime || row[2] || ''),
-          deviceId: String(parsed.deviceId || row[3] || ''),
-          source: String(parsed.source || row[4] || 'ZKTeco')
-        });
-      }
-      qStmt.free();
-    } else {
-      totalForQuery = totalAll;
-      const qStmt = db.prepare(
-        'SELECT id, employee_id, punch_datetime, device_id, source, data, created_at FROM attendance_punches ORDER BY punch_datetime DESC LIMIT ?'
-      );
-      qStmt.bind([limit]);
-      while (qStmt.step()) {
-        const row = qStmt.get();
-        let parsed: any = {};
-        try { parsed = JSON.parse(String(row[5] || '{}')); } catch {}
-        punches.push({
-          ...parsed,
-          id: String(parsed.id || row[0] || ''),
-          employeeId: String(parsed.employeeId || row[1] || ''),
-          punchDatetime: String(parsed.punchDatetime || row[2] || ''),
-          deviceId: String(parsed.deviceId || row[3] || ''),
-          source: String(parsed.source || row[4] || 'ZKTeco')
-        });
-      }
-      qStmt.free();
-    }
-  } catch (e: any) {
     return {
-      success: false,
-      error: e?.message || 'SQLite punch read failed',
-      database: 'SQLite',
-      dbPath: getSqliteDbPath(),
-      totalAll: 0,
-      totalMatched: 0,
-      punches: []
+      success: true,
+      database: 'SQLite (PunchLogs.db)',
+      dbPath: getPunchLogsDbPath(),
+      punchDbPath: getPunchLogsDbPath(),
+      deviceId: filterDevId || 'ALL',
+      totalAll,
+      totalMatched: totalForQuery,
+      returnedCount: punches.length,
+      latestPunchDatetime: punches[0]?.punchDatetime || null,
+      punches
     };
-  }
-
-  return {
-    success: true,
-    database: 'SQLite',
-    dbPath: getSqliteDbPath(),
-    deviceId: filterDevId || 'ALL',
-    totalAll,
-    totalMatched: totalForQuery,
-    returnedCount: punches.length,
-    latestPunchDatetime: punches[0]?.punchDatetime || null,
-    punches
-  };
+  });
 }
 
 export async function normalizeDefaultFleetNamesAndDirectionsInSqlite(): Promise<number> {
@@ -2257,135 +2649,120 @@ export async function getAttendanceLogsForExportFromSqlite(options: {
   const end = String(options.endDate || '').trim().slice(0, 10);
   const onlyDb = options.onlyDatabaseEmployees !== false;
 
-  return withReadOnlySqliteSnapshot((db) => {
-    const empById = new Map<string, { id: string; name: string; department: string }>();
-    const empLookup = new Map<string, string>();
-    const mapByDevUser = new Map<string, string>();
+  return withReadOnlySqliteSnapshot((db) =>
+    withReadOnlyPunchLogsSnapshot((punchDb) => {
+      const empById = new Map<string, { id: string; name: string; department: string }>();
+      const empLookup = new Map<string, string>();
+      const mapByDevUser = new Map<string, string>();
 
-    try {
-      const eRes = db.exec('SELECT id, name, department, data FROM employees');
-      if (eRes.length > 0) {
-        for (const r of eRes[0].values) {
-          const eid = String(r[0] || '').trim();
-          if (!eid) continue;
-          let name = String(r[1] || eid).trim();
-          let dept = String(r[2] || 'General').trim();
-          let dataObj: any = {};
-          if (r[3]) {
-            try {
-              dataObj = JSON.parse(String(r[3]));
-              if (dataObj.name) name = String(dataObj.name).trim();
-              if (dataObj.department) dept = String(dataObj.department).trim();
-            } catch {}
-          }
-          empById.set(eid, { id: eid, name, department: dept });
-          empLookup.set(eid, eid);
-          empLookup.set(eid.toLowerCase(), eid);
-          const norm = normalizeEmpId(eid);
-          if (norm) empLookup.set(norm, eid);
-        }
-      }
-    } catch {}
-
-    try {
-      const mRes = db.exec('SELECT device_user_id, employee_id FROM zk_user_mappings');
-      if (mRes.length > 0) {
-        for (const r of mRes[0].values) {
-          const devUid = String(r[0] || '').trim();
-          const empId = String(r[1] || '').trim();
-          if (devUid && empId) {
-            mapByDevUser.set(devUid, empId);
-            mapByDevUser.set(devUid.toLowerCase(), empId);
-            const norm = normalizeEmpId(devUid);
-            if (norm) mapByDevUser.set(norm, empId);
-          }
-        }
-      }
-    } catch {}
-
-    const rows: Array<{ Department: string; Name: string; EmpCode: string; PunchDateTime: string }> = [];
-    const stmt = db.prepare(`
-      SELECT id, employee_id, punch_datetime, source, data
-      FROM attendance_punches
-      WHERE substr(punch_datetime, 1, 10) >= ? AND substr(punch_datetime, 1, 10) <= ?
-      ORDER BY punch_datetime ASC
-    `);
-    stmt.bind([start, end]);
-    while (stmt.step()) {
-      const row = stmt.get();
-      const id = String(row[0] || '').trim();
-      const rawEmpId = String(row[1] || '').trim();
-      const rawDt = String(row[2] || '').trim();
-      let source = String(row[3] || '').trim();
-      let pObj: any = {};
-      if (row[4]) {
-        try { pObj = JSON.parse(String(row[4])); } catch {}
-      }
-      source = String(pObj.source || source || '');
-
-      // Exclude manual attendance corrections / forced attendance; keep terminal & uploaded punch logs
-      if (
-        source === 'Manual' ||
-        id.startsWith('manual_') ||
-        id.startsWith('force_') ||
-        pObj.importFormat === 'manual'
-      ) {
-        continue;
-      }
-
-      const normRaw = normalizeEmpId(rawEmpId);
-      const matchedEmpId =
-        empLookup.get(rawEmpId) ||
-        empLookup.get(rawEmpId.toLowerCase()) ||
-        (normRaw ? empLookup.get(normRaw) : undefined) ||
-        mapByDevUser.get(rawEmpId) ||
-        (normRaw ? mapByDevUser.get(normRaw) : undefined);
-
-      const empInfo = matchedEmpId ? empById.get(matchedEmpId) : undefined;
-      if (onlyDb && !empInfo) {
-        continue;
-      }
-
-      const formattedDt = rawDt.replace('T', ' ').slice(0, 19);
-      rows.push({
-        Department: empInfo?.department || 'Unregistered',
-        Name: empInfo?.name || String(pObj.deviceUserId || rawEmpId),
-        EmpCode: empInfo?.id || rawEmpId,
-        PunchDateTime: formattedDt
-      });
-    }
-    stmt.free();
-
-    if (!onlyDb) {
       try {
-        const uStmt = db.prepare('SELECT data FROM zk_unmapped_punches');
-        while (uStmt.step()) {
-          const row = uStmt.get();
-          let uObj: any = {};
-          try { uObj = JSON.parse(String(row[0] || '{}')); } catch { continue; }
-          if (uObj.status && uObj.status !== 'pending') continue;
-          const dt = String(uObj.punchDateTime || '').replace('T', ' ').slice(0, 19);
-          const datePart = dt.slice(0, 10);
-          if (!datePart || datePart < start || datePart > end) continue;
-          rows.push({
-            Department: 'Unmapped',
-            Name: String(uObj.deviceName || 'Biometric Terminal'),
-            EmpCode: String(uObj.deviceUserId || ''),
-            PunchDateTime: dt
-          });
+        const eRes = db.exec('SELECT id, name, department, data FROM employees');
+        if (eRes.length > 0) {
+          for (const r of eRes[0].values) {
+            const eid = String(r[0] || '').trim();
+            if (!eid) continue;
+            let name = String(r[1] || eid).trim();
+            let dept = String(r[2] || 'General').trim();
+            let dataObj: any = {};
+            if (r[3]) {
+              try {
+                dataObj = JSON.parse(String(r[3]));
+                if (dataObj.name) name = String(dataObj.name).trim();
+                if (dataObj.department) dept = String(dataObj.department).trim();
+              } catch {}
+            }
+            empById.set(eid, { id: eid, name, department: dept });
+            empLookup.set(eid, eid);
+            empLookup.set(eid.toLowerCase(), eid);
+            const norm = normalizeEmpId(eid);
+            if (norm) empLookup.set(norm, eid);
+          }
         }
-        uStmt.free();
       } catch {}
-      rows.sort((a, b) => a.PunchDateTime.localeCompare(b.PunchDateTime));
-    }
 
-    return {
-      success: true,
-      startDate: start,
-      endDate: end,
-      onlyDatabaseEmployees: onlyDb,
-      totalRows: rows.length,
-      rows
-    };
-  });
+      try {
+        const mRes = db.exec('SELECT device_user_id, employee_id FROM zk_user_mappings');
+        if (mRes.length > 0) {
+          for (const r of mRes[0].values) {
+            const devUid = String(r[0] || '').trim();
+            const empId = String(r[1] || '').trim();
+            if (devUid && empId) {
+              mapByDevUser.set(devUid, empId);
+              mapByDevUser.set(devUid.toLowerCase(), empId);
+              const norm = normalizeEmpId(devUid);
+              if (norm) mapByDevUser.set(norm, empId);
+            }
+          }
+        }
+      } catch {}
+
+      const rows: Array<{ Department: string; Name: string; EmpCode: string; PunchDateTime: string }> = [];
+      const stmt = punchDb.prepare(`
+        SELECT id, employee_id, employee_no, employee_name, department, punch_datetime, source, mapping_status, raw_data
+        FROM punch_logs
+        WHERE substr(punch_datetime, 1, 10) >= ? AND substr(punch_datetime, 1, 10) <= ?
+        ORDER BY punch_datetime ASC
+      `);
+      stmt.bind([start, end]);
+      while (stmt.step()) {
+        const row = stmt.get();
+        const id = String(row[0] || '').trim();
+        const rawEmpId = String(row[1] || row[2] || '').trim();
+        const rawEmpNo = String(row[2] || rawEmpId).trim();
+        const rawEmpName = String(row[3] || '').trim();
+        const rawDept = String(row[4] || '').trim();
+        const rawDt = String(row[5] || '').trim();
+        let source = String(row[6] || '').trim();
+        const mappingStatus = String(row[7] || 'mapped').trim();
+        let pObj: any = {};
+        if (row[8]) {
+          try { pObj = JSON.parse(String(row[8])); } catch {}
+        }
+        source = String(pObj.source || source || '');
+
+        // Exclude manual attendance corrections / forced attendance; keep terminal & uploaded punch logs
+        if (
+          source === 'Manual' ||
+          id.startsWith('manual_') ||
+          id.startsWith('force_') ||
+          pObj.importFormat === 'manual'
+        ) {
+          continue;
+        }
+
+        const normRaw = normalizeEmpId(rawEmpNo || rawEmpId);
+        const matchedEmpId =
+          empLookup.get(rawEmpId) ||
+          empLookup.get(rawEmpNo) ||
+          empLookup.get(rawEmpId.toLowerCase()) ||
+          (normRaw ? empLookup.get(normRaw) : undefined) ||
+          mapByDevUser.get(rawEmpNo) ||
+          mapByDevUser.get(rawEmpId) ||
+          (normRaw ? mapByDevUser.get(normRaw) : undefined);
+
+        const empInfo = matchedEmpId ? empById.get(matchedEmpId) : undefined;
+        if (onlyDb && (!empInfo || mappingStatus === 'unmapped')) {
+          continue;
+        }
+
+        const formattedDt = rawDt.replace('T', ' ').slice(0, 19);
+        rows.push({
+          Department: empInfo?.department || rawDept || (mappingStatus === 'unmapped' ? 'Unmapped' : 'Unregistered'),
+          Name: empInfo?.name || rawEmpName || String(pObj.deviceUserId || rawEmpNo || rawEmpId),
+          EmpCode: empInfo?.id || rawEmpNo || rawEmpId,
+          PunchDateTime: formattedDt
+        });
+      }
+      stmt.free();
+
+      return {
+        success: true,
+        startDate: start,
+        endDate: end,
+        onlyDatabaseEmployees: onlyDb,
+        totalRows: rows.length,
+        rows
+      };
+    })
+  );
 }

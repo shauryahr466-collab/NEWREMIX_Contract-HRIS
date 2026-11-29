@@ -259,9 +259,10 @@ export function BiometricHealth() {
           (dev.name && l.deviceName?.toLowerCase() === dev.name.toLowerCase())
       );
       const latestLog = logsForDev[0];
-      const lastSuccessLog = logsForDev.find((l) => l.status === 'Success');
+      const isSuccessStatus = (s?: string) => s === 'Successful' || s === 'Success';
+      const lastSuccessLog = logsForDev.find((l) => isSuccessStatus(l.status));
 
-      // Determine verified last successful sync timestamp strictly from Success sync records
+      // Determine verified last successful sync timestamp strictly from Successful sync records
       const candidateTimestamps = [
         dev.lastSuccessfulSync,
         lastSuccessLog?.timestamp,
@@ -271,7 +272,7 @@ export function BiometricHealth() {
       // Only trust legacy dev.lastSync when device has no Failed log matching it
       if (
         dev.lastSync &&
-        (!latestLog || latestLog.status === 'Success' || dev.lastSync !== latestLog.timestamp)
+        (!latestLog || isSuccessStatus(latestLog.status) || dev.lastSync !== latestLog.timestamp)
       ) {
         candidateTimestamps.push(dev.lastSync);
       }
@@ -302,7 +303,7 @@ export function BiometricHealth() {
     const onlineEnabled = enabledDevices.filter((d) => d.status === 'online');
 
     const latestSuccessLog =
-      syncLogs.find((l) => l.status === 'Success') || pollSummary?.lastSuccessfulSyncLog || null;
+      syncLogs.find((l) => l.status === 'Successful' || l.status === 'Success') || pollSummary?.lastSuccessfulSyncLog || null;
 
     const allSuccessTimestamps = [
       latestSuccessLog?.timestamp,
@@ -783,7 +784,7 @@ export function BiometricHealth() {
                               </p>
                               {latestLog && (
                                 <p className="text-[11px] text-slate-400 tabular-nums mt-0.5">
-                                  Last attempt failed ({formatSyncTimestamp(latestLog.timestamp)?.relative || 'recent'})
+                                  Last attempt: {latestLog.status} ({formatSyncTimestamp(latestLog.timestamp)?.relative || 'recent'})
                                 </p>
                               )}
                             </>

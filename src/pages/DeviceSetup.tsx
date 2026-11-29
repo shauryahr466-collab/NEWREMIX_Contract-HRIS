@@ -119,6 +119,19 @@ export const DeviceSetup: React.FC = () => {
   const [isSyncingNew, setIsSyncingNew] = useState(false);
   const [isFullReading, setIsFullReading] = useState(false);
   const [syncingDeviceId, setSyncingDeviceId] = useState<string | null>(null);
+  const [lastSyncOutcome, setLastSyncOutcome] = useState<{
+    deviceName: string;
+    deviceIP: string;
+    connectionStatus: 'Connected' | 'Not Connected';
+    syncStatus: 'Successful' | 'Partial' | 'Failed' | 'Not Connected';
+    recordsRead: number;
+    newRecords: number;
+    duplicates: number;
+    failedRecords: number;
+    totalInDatabase: number;
+    timestamp: string;
+    message?: string;
+  } | null>(null);
 
   // Download Attendance Logs (BS Date Range Export) State
   const [bsFromYear, setBsFromYear] = useState<number>(initialBs.year);
@@ -207,7 +220,27 @@ export const DeviceSetup: React.FC = () => {
     if (fullRead) setIsFullReading(true);
     else setIsSyncingNew(true);
     try {
-      await syncAllZkDevices(fullRead);
+      const res = await syncAllZkDevices(fullRead);
+      setLastSyncOutcome({
+        deviceName: `All Active Terminals (${res.devicesPolled})`,
+        deviceIP: `${res.reachableDevices}/${res.devicesPolled} Connected`,
+        connectionStatus: res.reachableDevices > 0 ? 'Connected' : 'Not Connected',
+        syncStatus:
+          res.reachableDevices === 0 && res.devicesPolled > 0
+            ? 'Not Connected'
+            : (res.totalFailed || 0) > 0
+              ? 'Partial'
+              : res.success
+                ? 'Successful'
+                : 'Failed',
+        recordsRead: res.totalRead,
+        newRecords: res.totalNew,
+        duplicates: res.totalDup || 0,
+        failedRecords: res.totalFailed || 0,
+        totalInDatabase: res.totalInDatabase ?? pollSummary?.totalInDatabase ?? punches.length,
+        timestamp: new Date().toISOString(),
+        message: res.message
+      });
       await loadPollSummary();
     } finally {
       setIsSyncingNew(false);
@@ -219,7 +252,20 @@ export const DeviceSetup: React.FC = () => {
     if (syncingDeviceId) return;
     setSyncingDeviceId(dev.id);
     try {
-      await syncZkDevice(dev.id, fullRead);
+      const res = await syncZkDevice(dev.id, fullRead);
+      setLastSyncOutcome({
+        deviceName: dev.name,
+        deviceIP: `${dev.ip}:${dev.port || 4370}`,
+        connectionStatus: res.connectionStatus || (res.success ? 'Connected' : 'Not Connected'),
+        syncStatus: res.syncStatus || (res.success ? 'Successful' : 'Not Connected'),
+        recordsRead: res.recordsRead,
+        newRecords: res.newRecords,
+        duplicates: res.duplicates,
+        failedRecords: res.failedRecords || 0,
+        totalInDatabase: res.totalInDatabase ?? pollSummary?.totalInDatabase ?? punches.length,
+        timestamp: new Date().toISOString(),
+        message: res.message
+      });
       await loadPollSummary();
     } finally {
       setSyncingDeviceId(null);
@@ -893,10 +939,10 @@ export const DeviceSetup: React.FC = () => {
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 flex-1">
           <div className="sm:border-r border-slate-100 dark:border-slate-800 pr-3">
             <span className="text-[11px] uppercase tracking-wider text-slate-500 font-semibold block">
-              SQLite Punch Logs
+              PunchLogs.db Records
             </span>
             <span className="text-lg font-bold text-slate-900 dark:text-white tabular-nums">
-              {(pollSummary?.punchCount ?? punches.length).toLocaleString()}
+              {(pollSummary?.totalInDatabase ?? pollSummary?.punchCount ?? punches.length).toLocaleString()}
             </span>
           </div>
           <div className="sm:border-r border-slate-100 dark:border-slate-800 pr-3">
@@ -986,6 +1032,123 @@ export const DeviceSetup: React.FC = () => {
           </div>
         </div>
       </div>
+
+      {/* ZKT Synchronization Summary Card */}
+      {(() => {
+        const latestLog = zkSyncLogs[0] || pollSummary?.latestSyncLog;
+        const latestSuccess = zkSyncLogs.find(l => l.status === 'Successful' || l.status === 'Success') || pollSummary?.lastSuccessfulSyncLog;
+        const summaryItem = lastSyncOutcome || (latestLog
+          ? {
+              deviceName: latestLog.deviceName || 'ZKTeco Device',
+              deviceIP: latestLog.deviceIP || zkDevices.find(d => d.id === latestLog.deviceId)?.ip || '—',
+              connectionStatus:
+                latestLog.connectionStatus ||
+                (latestLog.status === 'Not Connected' || latestLog.status === 'Failed' ? 'Not Connected' : 'Connected'),
+              syncStatus:
+                latestLog.status === 'Success'
+                  ? 'Successful'
+                  : (latestLog.status || 'Successful'),
+              recordsRead: Number(latestLog.recordsRead || 0),
+              newRecords: Number(latestLog.newRecords || 0),
+              duplicates: Number(latestLog.duplicates || 0),
+              failedRecords: Number(latestLog.failedRecords ?? latestLog.errors ?? 0),
+              totalInDatabase: Number(latestLog.totalInDatabase ?? pollSummary?.totalInDatabase ?? pollSummary?.punchCount ?? punches.length),
+              timestamp: latestLog.timestamp,
+              message: latestLog.message
+            }
+          : null);
+
+        if (!summaryItem) return null;
+
+        const statusBadgeCls =
+          summaryItem.syncStatus === 'Successful'
+            ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800'
+            : summaryItem.syncStatus === 'Partial'
+              ? 'bg-amber-50 text-amber-700 border-amber-200 dark:bg-amber-950/40 dark:text-amber-300 dark:border-amber-800'
+              : 'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/40 dark:text-rose-300 dark:border-rose-800';
+
+        return (
+          <div className="bg-white dark:bg-slate-900 rounded-xl border border-slate-200 dark:border-slate-800 p-4 space-y-3">
+            <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-slate-100 dark:border-slate-800 pb-3">
+              <div className="flex items-center gap-2.5 flex-wrap">
+                <span className="text-xs font-bold uppercase tracking-wider text-slate-900 dark:text-slate-100">
+                  ZKT Synchronization Summary
+                </span>
+                <span className="text-xs font-semibold text-slate-700 dark:text-slate-200">
+                  {summaryItem.deviceName}
+                </span>
+                <span className="text-[11px] font-mono text-slate-500 dark:text-slate-400">
+                  ({summaryItem.deviceIP})
+                </span>
+                <span
+                  className={`px-2 py-0.5 text-[11px] font-semibold rounded border ${
+                    summaryItem.connectionStatus === 'Connected'
+                      ? 'bg-emerald-50 text-emerald-700 border-emerald-200 dark:bg-emerald-950/40 dark:text-emerald-300 dark:border-emerald-800'
+                      : 'bg-rose-50 text-rose-700 border-rose-200 dark:bg-rose-950/40 dark:text-rose-300 dark:border-rose-800'
+                  }`}
+                >
+                  {summaryItem.connectionStatus}
+                </span>
+                <span className={`px-2 py-0.5 text-[11px] font-semibold rounded border ${statusBadgeCls}`}>
+                  {summaryItem.syncStatus}
+                </span>
+              </div>
+              <div className="text-[11px] text-slate-500 dark:text-slate-400 font-mono tabular-nums">
+                Last Successful Sync: {formatReaderSyncDateTime(latestSuccess?.timestamp)}
+              </div>
+            </div>
+
+            {summaryItem.message && (
+              <p className="text-xs text-slate-600 dark:text-slate-300">
+                {summaryItem.message}
+              </p>
+            )}
+
+            <div className="grid grid-cols-2 sm:grid-cols-5 gap-3">
+              <div className="px-3 py-2 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-100 dark:border-slate-800">
+                <span className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold block">
+                  Retrieved
+                </span>
+                <span className="text-sm font-bold text-slate-900 dark:text-white font-mono tabular-nums">
+                  {summaryItem.recordsRead.toLocaleString()}
+                </span>
+              </div>
+              <div className="px-3 py-2 rounded-lg bg-emerald-50/70 dark:bg-emerald-950/20 border border-emerald-100 dark:border-emerald-900/40">
+                <span className="text-[10px] uppercase tracking-wider text-emerald-700 dark:text-emerald-400 font-semibold block">
+                  New Inserted
+                </span>
+                <span className="text-sm font-bold text-emerald-700 dark:text-emerald-300 font-mono tabular-nums">
+                  {summaryItem.newRecords.toLocaleString()}
+                </span>
+              </div>
+              <div className="px-3 py-2 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-100 dark:border-slate-800">
+                <span className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold block">
+                  Duplicates Skipped
+                </span>
+                <span className="text-sm font-bold text-slate-700 dark:text-slate-300 font-mono tabular-nums">
+                  {summaryItem.duplicates.toLocaleString()}
+                </span>
+              </div>
+              <div className="px-3 py-2 rounded-lg bg-slate-50 dark:bg-slate-800/50 border border-slate-100 dark:border-slate-800">
+                <span className="text-[10px] uppercase tracking-wider text-slate-500 font-semibold block">
+                  Invalid / Failed
+                </span>
+                <span className={`text-sm font-bold font-mono tabular-nums ${summaryItem.failedRecords > 0 ? 'text-rose-600 dark:text-rose-400' : 'text-slate-700 dark:text-slate-300'}`}>
+                  {summaryItem.failedRecords.toLocaleString()}
+                </span>
+              </div>
+              <div className="px-3 py-2 rounded-lg bg-indigo-50/70 dark:bg-indigo-950/20 border border-indigo-100 dark:border-indigo-900/40">
+                <span className="text-[10px] uppercase tracking-wider text-indigo-700 dark:text-indigo-400 font-semibold block">
+                  Stored in PunchLogs.db
+                </span>
+                <span className="text-sm font-bold text-indigo-700 dark:text-indigo-300 font-mono tabular-nums">
+                  {summaryItem.totalInDatabase.toLocaleString()}
+                </span>
+              </div>
+            </div>
+          </div>
+        );
+      })()}
 
       {/* Navigation Tabs */}
       <div className="flex flex-wrap gap-1 border-b border-slate-200 dark:border-slate-800">
@@ -1132,7 +1295,7 @@ export const DeviceSetup: React.FC = () => {
                               {formatReaderSyncDateTime(lastSyncTs)}
                             </div>
                             <div className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5 font-mono">
-                              {lastNew.toLocaleString()} new · {lastRead.toLocaleString()} read
+                              {lastNew.toLocaleString()} new · {(dev.lastDuplicatesSkipped ?? 0).toLocaleString()} dup · {lastRead.toLocaleString()} read
                             </div>
                           </td>
 
@@ -1469,41 +1632,60 @@ export const DeviceSetup: React.FC = () => {
                 <thead className="bg-slate-50 dark:bg-slate-800/60 text-slate-500 dark:text-slate-400 uppercase font-semibold text-[11px]">
                   <tr>
                     <th className="px-5 py-3">Timestamp</th>
-                    <th className="px-5 py-3">Device Name</th>
+                    <th className="px-5 py-3">Device Name &amp; IP</th>
                     <th className="px-5 py-3">Status</th>
-                    <th className="px-5 py-3 text-right">Read</th>
-                    <th className="px-5 py-3 text-right">New Punches</th>
-                    <th className="px-5 py-3 text-right">Duplicates</th>
+                    <th className="px-5 py-3 text-right">Retrieved</th>
+                    <th className="px-5 py-3 text-right">New Inserted</th>
+                    <th className="px-5 py-3 text-right">Duplicates Skipped</th>
+                    <th className="px-5 py-3 text-right">Failed</th>
+                    <th className="px-5 py-3 text-right">Total in DB</th>
                     <th className="px-5 py-3 text-right">Duration</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-100 dark:divide-slate-800">
-                  {zkSyncLogs.map((log) => (
-                    <tr key={log.id} className="hover:bg-slate-50/60 dark:hover:bg-slate-800/40">
-                      <td className="px-5 py-3 font-mono text-slate-500 tabular-nums">
-                        {new Date(log.timestamp).toLocaleString()}
-                      </td>
-                      <td className="px-5 py-3 font-medium text-slate-900 dark:text-slate-100">{log.deviceName}</td>
-                      <td className="px-5 py-3">
-                        <span
-                          className={`font-semibold ${
-                            log.status === 'Success'
-                              ? 'text-emerald-600 dark:text-emerald-400'
-                              : 'text-rose-600 dark:text-rose-400'
-                          }`}
-                        >
-                          {log.status}
-                        </span>
-                      </td>
-                      <td className="px-5 py-3 text-right font-mono tabular-nums">{log.recordsRead}</td>
-                      <td className="px-5 py-3 text-right font-mono font-bold text-emerald-600 tabular-nums">{log.newRecords}</td>
-                      <td className="px-5 py-3 text-right font-mono text-slate-400 tabular-nums">{log.duplicates}</td>
-                      <td className="px-5 py-3 text-right font-mono tabular-nums">{log.durationMs}ms</td>
-                    </tr>
-                  ))}
+                  {zkSyncLogs.map((log) => {
+                    const displayStatus = log.status === 'Success' ? 'Successful' : log.status;
+                    const isSuccess = displayStatus === 'Successful';
+                    const isPartial = displayStatus === 'Partial';
+                    const failedCnt = Number(log.failedRecords ?? log.errors ?? 0);
+                    return (
+                      <tr key={log.id} className="hover:bg-slate-50/60 dark:hover:bg-slate-800/40">
+                        <td className="px-5 py-3 font-mono text-slate-500 tabular-nums">
+                          {new Date(log.timestamp).toLocaleString()}
+                        </td>
+                        <td className="px-5 py-3">
+                          <div className="font-medium text-slate-900 dark:text-slate-100">{log.deviceName}</div>
+                          {log.deviceIP && (
+                            <div className="text-[11px] font-mono text-slate-400">{log.deviceIP}</div>
+                          )}
+                        </td>
+                        <td className="px-5 py-3">
+                          <span
+                            className={`font-semibold ${
+                              isSuccess
+                                ? 'text-emerald-600 dark:text-emerald-400'
+                                : isPartial
+                                  ? 'text-amber-600 dark:text-amber-400'
+                                  : 'text-rose-600 dark:text-rose-400'
+                            }`}
+                          >
+                            {displayStatus}
+                          </span>
+                        </td>
+                        <td className="px-5 py-3 text-right font-mono tabular-nums">{log.recordsRead}</td>
+                        <td className="px-5 py-3 text-right font-mono font-bold text-emerald-600 tabular-nums">{log.newRecords}</td>
+                        <td className="px-5 py-3 text-right font-mono text-slate-500 tabular-nums">{log.duplicates}</td>
+                        <td className="px-5 py-3 text-right font-mono text-rose-600 tabular-nums">{failedCnt}</td>
+                        <td className="px-5 py-3 text-right font-mono text-indigo-600 dark:text-indigo-400 tabular-nums">
+                          {log.totalInDatabase !== undefined ? log.totalInDatabase.toLocaleString() : '—'}
+                        </td>
+                        <td className="px-5 py-3 text-right font-mono tabular-nums">{log.durationMs}ms</td>
+                      </tr>
+                    );
+                  })}
                   {zkSyncLogs.length === 0 && (
                     <tr>
-                      <td colSpan={7} className="px-5 py-8 text-center text-slate-500">
+                      <td colSpan={9} className="px-5 py-8 text-center text-slate-500">
                         No log download history recorded yet.
                       </td>
                     </tr>

@@ -6,6 +6,7 @@ import zlib from 'zlib';
 import dotenv from 'dotenv';
 import { localRouter } from './src/server/localApi.js';
 import { getSqliteDb, getSqliteDbPath } from './src/server/sqliteDb.js';
+import { getPunchLogsDb, getPunchLogsDbPath } from './src/server/punchLogsDb.js';
 import {
   zkPollingState,
   getZkPollingSummaryFromSqlite,
@@ -95,7 +96,13 @@ async function startServer() {
   // Health Check Endpoint (Used by Caddy active health checks)
   app.get('/api/health', (_req, res) => {
     res.setHeader('Cache-Control', 'no-store');
-    res.status(200).json({ status: 'ok', database: 'SQLite', dbPath: getSqliteDbPath() });
+    res.status(200).json({
+      status: 'ok',
+      database: 'SQLite',
+      dbPath: getSqliteDbPath(),
+      punchDatabase: 'PunchLogs.db',
+      punchDbPath: getPunchLogsDbPath()
+    });
   });
 
   // =========================================================================
@@ -378,8 +385,12 @@ async function startServer() {
       const authUser = (req as any).authUser;
       const isSuper = authUser?.role === 'Super Admin' || isBootstrapSuperAdminEmail(authUser?.email);
       if (!isSuper) {
-        const { dbPath: _dbp, watchFolderPath: _wfp, ...safeSummary } = summary as any;
-        return res.json({ ...safeSummary, dbPath: 'Database.db (Protected)' });
+        const { dbPath: _dbp, punchDbPath: _pdbp, watchFolderPath: _wfp, ...safeSummary } = summary as any;
+        return res.json({
+          ...safeSummary,
+          dbPath: 'Database.db (Protected)',
+          punchDbPath: 'PunchLogs.db (Protected)'
+        });
       }
       return res.json(summary);
     } catch (e: any) {
@@ -440,16 +451,23 @@ async function startServer() {
         return res.json({
           ...pollRes,
           database: 'SQLite',
-          message: `Read-Only Collector Mode active: scanned SQLite snapshot (${pollRes.punchCount} total punches${pollRes.changed ? `, ${pollRes.delta} new detected` : ', up to date'}). External biometric collector owns raw punch writes.`
+          punchDbPath: getPunchLogsDbPath(),
+          message: `Read-Only Collector Mode active: scanned PunchLogs.db snapshot (${pollRes.punchCount} total punches${pollRes.changed ? `, ${pollRes.delta} new detected` : ', up to date'}).`
         });
       }
+      const totalNew = 'totalNew' in pollRes ? Number(pollRes.totalNew || 0) : 0;
+      const totalDup = 'totalDup' in pollRes ? Number(pollRes.totalDup || 0) : 0;
+      const totalInDb = 'totalSystemLogs' in pollRes ? Number(pollRes.totalSystemLogs || 0) : 0;
       res.json({
         ...pollRes,
         database: 'SQLite',
         dbPath: getSqliteDbPath(),
+        punchDbPath: getPunchLogsDbPath(),
+        totalDup,
+        totalInDatabase: totalInDb,
         message: 'skippedBusy' in pollRes && pollRes.skippedBusy
           ? 'ZKT polling cycle already running'
-          : `Polled ${'devicesPolled' in pollRes ? pollRes.devicesPolled : 0} enabled devices (${'reachableDevices' in pollRes ? pollRes.reachableDevices : 0} reachable) · ${'totalNew' in pollRes ? pollRes.totalNew : 0} new punches stored in SQLite (${'totalSystemLogs' in pollRes ? pollRes.totalSystemLogs : 0} total logs).`
+          : `Synchronization completed successfully. ${totalNew} new records inserted and ${totalDup} duplicate records skipped.`
       });
     } catch (e: any) {
       res.status(500).json({ success: false, error: e.message || 'ZKT batch poll failed' });
@@ -474,14 +492,16 @@ async function startServer() {
           newRecords: obs.delta,
           duplicates: 0,
           punchCount: obs.punchCount,
-          message: `Read-Only Collector Mode active: observed ${obs.punchCount} SQLite punches without overwriting raw punch tables.`
+          punchDbPath: getPunchLogsDbPath(),
+          message: `Read-Only Collector Mode active: observed ${obs.punchCount} PunchLogs.db records without overwriting raw punch tables.`
         });
       }
       const result = await pollSingleZkDeviceToSqlite(target, mode || 'Single Device Sync', { fullRead: Boolean(fullRead) });
       return res.json({
         ...result,
         database: 'SQLite',
-        dbPath: getSqliteDbPath()
+        dbPath: getSqliteDbPath(),
+        punchDbPath: getPunchLogsDbPath()
       });
     } catch (e: any) {
       return res.status(500).json({ success: false, error: e.message || 'Device poll failed' });
@@ -535,6 +555,7 @@ async function startServer() {
           ...result,
           database: 'SQLite',
           dbPath: getSqliteDbPath(),
+          punchDbPath: getPunchLogsDbPath(),
           storedInSqlite: stored.totalMatched,
           latestStoredPunches: stored.punches
         });
@@ -545,6 +566,7 @@ async function startServer() {
         ...pollRes,
         database: 'SQLite',
         dbPath: getSqliteDbPath(),
+        punchDbPath: getPunchLogsDbPath(),
         storedInSqlite: stored.totalAll,
         latestStoredPunches: stored.punches
       });
@@ -562,7 +584,7 @@ async function startServer() {
       const authUser = (req as any).authUser;
       const isSuper = authUser?.role === 'Super Admin' || isBootstrapSuperAdminEmail(authUser?.email);
       if (!isSuper) {
-        const { dbPath: _dbp, ...safeData } = data as any;
+        const { dbPath: _dbp, punchDbPath: _pdbp, ...safeData } = data as any;
         return res.json(safeData);
       }
       return res.json(data);
@@ -587,6 +609,7 @@ async function startServer() {
         ...recon,
         database: 'SQLite',
         dbPath: getSqliteDbPath(),
+        punchDbPath: getPunchLogsDbPath(),
         message: `System reconciliation complete: ${recon.mappingsCreated} mappings synced, ${recon.unmappedResolved} unmapped resolved, ${recon.punchesAdded} punches stored across ${recon.activeEmployees} active employees.`
       });
     } catch (e: any) {
@@ -679,7 +702,8 @@ async function startServer() {
         ...result,
         database: 'SQLite',
         dbPath: getSqliteDbPath(),
-        message: `Scanned ${result.filesScanned} file(s) in Watch Folder: ${result.newRecords} new punches stored in SQLite (${result.duplicates} duplicates skipped).`
+        punchDbPath: getPunchLogsDbPath(),
+        message: `Scanned ${result.filesScanned} file(s) in Watch Folder: ${result.newRecords} new punches stored in PunchLogs.db (${result.duplicates} duplicates skipped).`
       });
     } catch (e: any) {
       return res.status(500).json({ success: false, error: e.message || 'Watch folder scan failed' });
@@ -703,13 +727,14 @@ async function startServer() {
         durationMs: Date.now() - startTime,
         mode: mode || 'Raw Log Import',
         deviceStatus: 'online',
-        status: 'Success'
+        status: 'Successful'
       });
       return res.json({
         ...ingested,
         database: 'SQLite',
         dbPath: getSqliteDbPath(),
-        message: `Parsed ${parsed.length} punches -> stored ${ingested.newRecords} new in SQLite (${ingested.duplicates} duplicates, ${ingested.unmappedCount} unmapped).`
+        punchDbPath: getPunchLogsDbPath(),
+        message: `Synchronization completed successfully. ${ingested.newRecords} new records inserted and ${ingested.duplicates} duplicate records skipped.`
       });
     } catch (e: any) {
       return res.status(500).json({ success: false, error: e.message || 'Raw upload failed' });
@@ -748,7 +773,7 @@ async function startServer() {
           punches: parsedPunches,
           mode: 'ADMS Push',
           deviceStatus: 'online',
-          status: 'Success'
+          status: 'Successful'
         });
         return res.send(`OK: ${ingested.recordsRead}`);
       }
@@ -793,13 +818,17 @@ async function startServer() {
       const cleanedPunches = rawList
         .map((p: any) => {
           const dt = normalizeZkDateTime(p.punchDateTime || p.punchDatetime || p.recordTime || p.timestamp);
-          const uid = String(p.deviceUserId || p.userId || p.employeeId || '').trim();
+          const uid = String(p.deviceUserId || p.userId || p.employeeNo || p.employeeId || '').trim();
           if (!uid || !dt) return null;
           return {
             deviceUserId: uid,
             punchDateTime: dt,
-            verifyMode: p.verifyMode !== undefined ? Number(p.verifyMode) : undefined,
-            inOutMode: p.inOutMode !== undefined ? Number(p.inOutMode) : undefined
+            verifyMode: p.verifyMode !== undefined ? Number(p.verifyMode) : (p.verifyCode !== undefined ? Number(p.verifyCode) : undefined),
+            workCode: p.workCode !== undefined ? Number(p.workCode) : undefined,
+            inOutMode: p.inOutMode !== undefined ? Number(p.inOutMode) : undefined,
+            employeeName: p.employeeName ? String(p.employeeName).trim() : undefined,
+            department: p.department ? String(p.department).trim() : undefined,
+            rawFields: p
           };
         })
         .filter(Boolean) as any[];
@@ -814,14 +843,15 @@ async function startServer() {
         durationMs: Date.now() - startTime,
         mode: mode || 'ZKT Agent / Import',
         deviceStatus: 'online',
-        status: 'Success'
+        status: 'Successful'
       });
 
       return res.json({
         ...result,
         database: 'SQLite',
         dbPath: getSqliteDbPath(),
-        message: `Stored ${result.newRecords} new punches in SQLite (${result.duplicates} duplicates, ${result.inactiveSkipped} inactive skipped, ${result.unmappedCount} unmapped).`
+        punchDbPath: getPunchLogsDbPath(),
+        message: `Synchronization completed successfully. ${result.newRecords} new records inserted and ${result.duplicates} duplicate records skipped.`
       });
     } catch (error: any) {
       return res.status(500).json({ success: false, error: error.message || 'ZKT agent sync failed' });
@@ -860,7 +890,8 @@ async function startServer() {
       const incoming = Array.isArray(req.body?.punches) ? req.body.punches : [];
       const policy = req.body?.policy;
       const db = await getSqliteDb();
-      const validation = validateIncomingPunchesAgainstDb(db, incoming, { policy });
+      const punchDb = await getPunchLogsDb();
+      const validation = validateIncomingPunchesAgainstDb(db, incoming, { policy }, punchDb);
       return res.json({
         success: true,
         checkedCount: incoming.length,
@@ -949,7 +980,7 @@ async function startServer() {
   }
 
   app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Server running on http://localhost:${PORT} (Database: SQLite at ${getSqliteDbPath()})`);
+    console.log(`Server running on http://localhost:${PORT} (HRIS: ${getSqliteDbPath()}, PunchLogs: ${getPunchLogsDbPath()})`);
   });
 }
 

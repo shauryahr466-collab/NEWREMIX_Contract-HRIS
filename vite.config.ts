@@ -11,14 +11,27 @@ export default defineConfig(() => {
         '@': path.resolve(__dirname, '.'),
       },
     },
+    optimizeDeps: {
+      include: [
+        'react',
+        'react-dom',
+        'react-router-dom',
+        'lucide-react',
+        'sonner',
+        'clsx',
+        'tailwind-merge',
+        'date-fns',
+        'nepali-date-converter',
+      ],
+    },
     build: {
       chunkSizeWarningLimit: 1000,
     },
     server: {
-      // HMR is disabled in AI Studio via DISABLE_HMR env var.
-      // Do not modifyâfile watching is disabled to prevent flickering during agent edits.
+      // HMR is disabled in AI Studio / local production-like hosting via DISABLE_HMR env var.
+      // Do not modify—file watching is disabled to prevent flickering and CPU lag.
       hmr: process.env.DISABLE_HMR !== 'true',
-      // Disable file watching when DISABLE_HMR is true to save CPU during agent edits.
+      // Disable file watching when DISABLE_HMR is true to save CPU/disk I/O.
       watch: process.env.DISABLE_HMR === 'true' ? null : {},
     },
   };

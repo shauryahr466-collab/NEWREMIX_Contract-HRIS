@@ -22,6 +22,10 @@ export function useRealtimeSync() {
   const reconnectTimerRef = useRef<NodeJS.Timeout | null>(null);
   const fallbackPollTimerRef = useRef<NodeJS.Timeout | null>(null);
 
+  const hasConnectedOnceRef = useRef<boolean>(false);
+  const connectionStatusRef = useRef<ConnectionStatus>('Disconnected');
+  connectionStatusRef.current = connectionStatus;
+
   const reconcileFromServer = useCallback(async () => {
     try {
       await Promise.all([
@@ -35,7 +39,9 @@ export function useRealtimeSync() {
 
   useEffect(() => {
     const token = getInMemorySessionToken();
-    if (!user || !token) {
+    const userEmail = String(user?.email || '').trim();
+    if (!userEmail || !token) {
+      hasConnectedOnceRef.current = false;
       setConnectionStatus('Disconnected');
       if (eventSourceRef.current) {
         eventSourceRef.current.close();
@@ -64,9 +70,14 @@ export function useRealtimeSync() {
 
       es.onopen = () => {
         if (!isMounted) return;
+        const wasReconnect = hasConnectedOnceRef.current || reconnectAttemptsRef.current > 0;
+        hasConnectedOnceRef.current = true;
         setConnectionStatus('Connected');
         reconnectAttemptsRef.current = 0;
-        reconcileFromServer();
+        // Bootstrap already hydrated SQLite state on initial open; only reconcile on actual reconnects
+        if (wasReconnect) {
+          reconcileFromServer();
+        }
       };
 
       const handleGlobalEvent = async (e: MessageEvent) => {
@@ -95,7 +106,7 @@ export function useRealtimeSync() {
           } else if (e.type === 'PayrollUpdated' || e.type === 'SettingsUpdated' || e.type === 'HolidaysUpdated') {
             await recalculate();
           } else if (e.type === 'UserPermissionsUpdated') {
-            if (!data.email || data.email.toLowerCase() === String(user?.email || '').toLowerCase()) {
+            if (!data.email || data.email.toLowerCase() === userEmail.toLowerCase()) {
               await refreshCurrentUserProfile();
             }
           }
@@ -142,13 +153,13 @@ export function useRealtimeSync() {
 
     connectSse();
 
-    // Fallback 30s poll digest check in case proxy/Caddy buffers SSE
+    // Fallback 30s health check in case proxy/Caddy buffers SSE
     fallbackPollTimerRef.current = setInterval(async () => {
       if (!isMounted) return;
       try {
         const res = await fetch('/api/health');
         if (res.ok) {
-          if (connectionStatus === 'Disconnected') {
+          if (connectionStatusRef.current === 'Disconnected') {
             setConnectionStatus('Connected');
           }
         } else {
@@ -168,7 +179,7 @@ export function useRealtimeSync() {
       if (reconnectTimerRef.current) clearTimeout(reconnectTimerRef.current);
       if (fallbackPollTimerRef.current) clearInterval(fallbackPollTimerRef.current);
     };
-  }, [user, refreshPunchesFromSqlite, recalculate, refreshCurrentUserProfile]);
+  }, [user?.email, refreshPunchesFromSqlite, refreshWorkflowTables, refreshApprovalAudits, recalculate, refreshCurrentUserProfile, reconcileFromServer]);
 
   return {
     connectionStatus,

@@ -249,7 +249,7 @@ export function processPunches(
     d.setDate(d.getDate() + 1);
   }
 
-  // Pre-calculate date metadata to avoid repeated Date parsing inside loop
+  // Pre-calculate date metadata once per date to avoid repeated Date parsing inside inner loops
   const dateInfoMap = new Map<string, {
     y: number;
     m: number;
@@ -268,16 +268,73 @@ export function processPunches(
     dateInfoMap.set(dateStr, { y, m, day, dayName, prevDate, nextDate });
   });
 
+  // Pre-compute shift-day timing windows once per (dateStr, shiftId) so 30k+ employee-day checks stay O(1)
+  const fallbackDefaultShift = {
+    id: 'shift-1',
+    name: 'Day Shift',
+    startTime: '09:00',
+    endTime: '18:00',
+    isNightShift: false,
+    graceTime: 15
+  } as any;
+
+  const shiftWindowCache = new Map<string, {
+    expectedStartMs: number;
+    expectedEndMs: number;
+    shiftDuration: number;
+    expectedHoursRounded: number;
+    windowStart: number;
+    windowEnd: number;
+    lateLimitMs: number;
+  }>();
+
+  const getShiftDayWindow = (
+    dateStr: string,
+    dateInfo: { y: number; m: number; day: number },
+    shift: any
+  ) => {
+    const startTimeStr = shift?.startTime || settings.shiftStartTime || '09:00';
+    const endTimeStr = shift?.endTime || settings.shiftEndTime || '18:00';
+    const isNight = Boolean(shift?.isNightShift);
+    const effectiveGraceTime = shift?.graceTime ?? settings.graceTime ?? 15;
+    const cacheKey = `${dateStr}|${shift?.id || ''}|${startTimeStr}|${endTimeStr}|${isNight ? 1 : 0}|${effectiveGraceTime}`;
+    const cached = shiftWindowCache.get(cacheKey);
+    if (cached) return cached;
+
+    const [hStart, mStart] = startTimeStr.split(':').map(Number);
+    const [hEnd, mEnd] = endTimeStr.split(':').map(Number);
+    const expectedStartMs = new Date(dateInfo.y, dateInfo.m - 1, dateInfo.day, hStart, mStart, 0).getTime();
+    let expectedEndMs = new Date(dateInfo.y, dateInfo.m - 1, dateInfo.day, hEnd, mEnd, 0).getTime();
+    if (isNight || expectedEndMs < expectedStartMs) {
+      expectedEndMs += 24 * 3600000;
+    }
+
+    const shiftDuration = Math.trunc((expectedEndMs - expectedStartMs) / 60000) / 60;
+    const win = {
+      expectedStartMs,
+      expectedEndMs,
+      shiftDuration,
+      expectedHoursRounded: Number(shiftDuration.toFixed(2)),
+      windowStart: expectedStartMs - 6 * 3600000,
+      windowEnd: expectedEndMs + 6 * 3600000,
+      lateLimitMs: expectedStartMs + effectiveGraceTime * 60000
+    };
+    shiftWindowCache.set(cacheKey, win);
+    return win;
+  };
+
   const processed: ProcessedAttendance[] = [];
   const mergeTime = settings.duplicateMergeTime || 5;
+  const empRecordsGrouped = new Map<string, ProcessedAttendance[]>();
 
   employees.forEach(emp => {
     if (emp.status && emp.status.toLowerCase() === 'inactive') return;
-    
+
     const normId = normalizeEmployeeId(emp.id);
     const empData = punchesByEmpAndDate.get(normId);
     const empWO = (emp.weeklyOff || 'Sunday').trim().toLowerCase();
-    
+    const empProcessedList: ProcessedAttendance[] = [];
+
     allDatesList.forEach(dateStr => {
       const dateInfo = dateInfoMap.get(dateStr)!;
       const isWeeklyOff = empWO.includes(dateInfo.dayName);
@@ -289,7 +346,7 @@ export function processPunches(
       );
 
       const assignment = assignmentMap.get(`${normId}_${dateStr}`);
-      
+
       let targetShiftId = '';
       let shiftSource: 'Manual Override' | 'Approved Roster' | 'Imported Roster' | 'Employee Default' | 'Auto Detected' = 'Employee Default';
 
@@ -311,81 +368,31 @@ export function processPunches(
 
       let shift = shiftMap.get(targetShiftId || '');
       if (!shift && targetShiftId) shift = shiftNameMap.get(targetShiftId.toLowerCase());
-
-      // Default Logic: If roster is blank (no assignment and no employee default shift), use first shift in master or Day Shift
       if (!shift && !targetShiftId) {
         shift = settings.shifts?.[0];
       }
-      
-      // Final fallback if still no shift
       if (!shift) {
-        shift = {
-          id: 'shift-1',
-          name: 'Day Shift',
-          startTime: '09:00',
-          endTime: '18:00',
-          isNightShift: false,
-          graceTime: 15
-        } as any;
+        shift = fallbackDefaultShift;
       }
 
-      const startTimeStr = shift?.startTime || settings.shiftStartTime || '09:00';
-      const endTimeStr = shift?.endTime || settings.shiftEndTime || '18:00';
-      const [hStart, mStart] = startTimeStr.split(':').map(Number);
-      const [hEnd, mEnd] = endTimeStr.split(':').map(Number);
-      
-      const expectedStart = new Date(dateInfo.y, dateInfo.m - 1, dateInfo.day, hStart, mStart, 0);
-      let expectedEnd = new Date(dateInfo.y, dateInfo.m - 1, dateInfo.day, hEnd, mEnd, 0);
-      
-      if (shift?.isNightShift || isBefore(expectedEnd, expectedStart)) {
-        expectedEnd = addHours(expectedEnd, 24);
-      }
+      const {
+        expectedStartMs,
+        expectedEndMs,
+        shiftDuration,
+        expectedHoursRounded,
+        windowStart,
+        windowEnd,
+        lateLimitMs
+      } = getShiftDayWindow(dateStr, dateInfo, shift);
 
-      const shiftDuration = differenceInMinutes(expectedEnd, expectedStart) / 60;
-      
-      // Define punch window: 6 hours before start to 10 hours after start (or 6 hours after end)
-      const windowStart = subHours(expectedStart, 6).getTime();
-      const windowEnd = addHours(expectedEnd, 6).getTime();
+      const prevList = empData?.get(dateInfo.prevDate);
+      const curList = empData?.get(dateStr);
+      const nextList = empData?.get(dateInfo.nextDate);
 
-      // Group punches by shift window - OPTIMIZED: only check punches from current and adjacent dates
-      const candidatePunches = [
-        ...(empData?.get(dateInfo.prevDate) || []),
-        ...(empData?.get(dateStr) || []),
-        ...(empData?.get(dateInfo.nextDate) || [])
-      ];
+      let rec: ProcessedAttendance;
 
-      const rawDayPunches = candidatePunches.filter(p => p._time >= windowStart && p._time < windowEnd);
-
-      // If today is a Public Holiday, exclude legitimate early-morning overnight shift OUT punches
-      // that belong to the previous non-holiday working day's night shift.
-      const dayPunchesAll = isPublicHoliday
-        ? rawDayPunches.filter(p => {
-            const pDate = extractPunchDateKey(p.punchDatetime);
-            if (pDate !== dateStr) return true;
-            return !isNightShiftOvernightOutPunch({
-              punchDatetime: p.punchDatetime,
-              employeeId: p.employeeId,
-              holidayMap: holidayMasterMap,
-              allPunches: candidatePunches,
-              employees,
-              shifts: settings.shifts,
-              shiftAssignments,
-            });
-          })
-        : rawDayPunches;
-
-      // Under 'prevent_overlaps' on a Public Holiday, prevent manual/file punches from colliding
-      // with existing ZKTeco biometric logs on the same holiday.
-      const hasZktOnHoliday =
-        isPublicHoliday && dayPunchesAll.some(p => (p.source || 'ZKTeco') === 'ZKTeco');
-      const dayPunches =
-        isPublicHoliday && holidayPolicy === 'prevent_overlaps' && hasZktOnHoliday
-          ? dayPunchesAll.filter(p => (p.source || 'ZKTeco') === 'ZKTeco')
-          : dayPunchesAll;
-
-      // Locked Public Holiday: auto-mark Public Holiday and block punches from counting as attendance
-      if (isPublicHoliday && isLockedHoliday) {
-        processed.push({
+      if (!prevList && !curList && !nextList) {
+        rec = {
           id: `${emp.id}_${dateStr}`,
           employeeId: emp.id,
           date: dateStr,
@@ -399,218 +406,256 @@ export function processPunches(
           shiftCode: shift?.id || 'DS',
           shiftName: shift?.name || 'Day Shift',
           shiftSource,
-          expectedHours: Number(shiftDuration.toFixed(2)),
-          status: 'Public Holiday',
-          remarks: holidayName,
-          logs: [],
-          rawLogs: dayPunchesAll.map(p => p.punchDatetime)
-        });
-      } else if (dayPunches.length > 0) {
-        const firstPunchObj = dayPunches[0];
-        const lastPunchObj = dayPunches[dayPunches.length - 1];
-
-        // Deduplicate logs within same window based on mergeTime
-        const validLogs: string[] = [];
-        dayPunches.forEach(p => {
-          if (validLogs.length === 0) validLogs.push(p.punchDatetime);
-          else {
-            const lastLogTime = parseISO(validLogs[validLogs.length - 1]).getTime();
-            if ((p._time - lastLogTime) / 60000 > mergeTime) {
-              validLogs.push(p.punchDatetime);
-            } else if (p.punchDatetime === lastPunchObj.punchDatetime) {
-              validLogs[validLogs.length - 1] = p.punchDatetime;
-            }
-          }
-        });
-
-        // Determine if a single punch is an IN or OUT based on proximity to shift boundaries
-        let firstPunchStr: string | null = null;
-        let lastPunchStr: string | null = null;
-
-        if (dayPunches.length === 1) {
-          const singlePunch = dayPunches[0];
-          const distToStart = Math.abs(singlePunch._time - expectedStart.getTime());
-          const distToEnd = Math.abs(singlePunch._time - expectedEnd.getTime());
-
-          if (distToEnd < distToStart && distToEnd < 360 * 60000) { // Closer to end and within 6 hours
-            firstPunchStr = null;
-            lastPunchStr = singlePunch.punchDatetime;
-          } else {
-            firstPunchStr = singlePunch.punchDatetime;
-            lastPunchStr = null;
-          }
-        } else {
-          firstPunchStr = dayPunches[0].punchDatetime;
-          lastPunchStr = dayPunches[dayPunches.length - 1].punchDatetime;
-        }
-
-        let workHours = 0;
-        let overtime = 0;
-        let lateMinutes = 0;
-        let earlyMinutes = 0;
-        let status: ProcessedAttendance['status'] = 'Absent';
-
-        const threshold = emp.targetWorkingHours || shiftDuration || settings.overtimeThreshold || 8;
-        const isOtEligible = emp.otEligible !== false;
-
-        workHours = (lastPunchObj._time - firstPunchObj._time) / 3600000;
-
-        const effectiveGraceTime = shift?.graceTime ?? settings.graceTime ?? 15;
-        const lateLimit = addMinutes(expectedStart, effectiveGraceTime);
-        const punchIn = firstPunchStr ? parseISO(firstPunchStr) : null;
-        const punchOut = lastPunchStr ? parseISO(lastPunchStr) : null;
-
-        if (punchIn && isAfter(punchIn, lateLimit) && shift?.id !== 'DS' && !isPublicHoliday) {
-          lateMinutes = Math.max(0, differenceInMinutes(punchIn, expectedStart));
-        }
-
-        if (punchOut && isBefore(punchOut, expectedEnd) && shift?.id !== 'DS' && !isPublicHoliday) {
-          earlyMinutes = Math.max(0, differenceInMinutes(expectedEnd, punchOut));
-        }
-
-        const isSameOrSinglePunch = dayPunches.length === 1 || !firstPunchStr || !lastPunchStr || firstPunchObj._time === lastPunchObj._time;
-
-        if (isSameOrSinglePunch) {
-          status = isPublicHoliday ? 'Public Holiday' : (isWeeklyOff ? 'Weekly Off' : 'SPF');
-        } else if (isPublicHoliday && (workHours < 4 || holidayRecord?.allowWorkedPph === false)) {
-          // Short duration (< 4 hours) or non-PPH holiday remains Public Holiday
-          status = 'Public Holiday';
-        } else if (isWeeklyOff && !isPublicHoliday && workHours < 4) {
-          // Short duration on Weekly Off (< 4 hours) is counted as Weekly Off (WO), not PWO
-          status = 'Weekly Off';
-        } else if (workHours < 1 && !isWeeklyOff && !isPublicHoliday) {
-          status = 'SPF';
-        } else {
-          if (isPublicHoliday) {
-            status = 'PPH';
-            if (isOtEligible && workHours > threshold) {
-              overtime = workHours - threshold;
-            }
-          } else if (isWeeklyOff) {
-            status = 'PWO';
-            if (isOtEligible && workHours > threshold) {
-              overtime = workHours - threshold;
-            }
-          } else {
-            if (isOtEligible && workHours > threshold) {
-              overtime = workHours - threshold;
-            }
-            status = 'Present';
-            if (lateMinutes > 0) status = 'Late';
-            if (earlyMinutes > 0 && lateMinutes === 0) status = 'Early';
-          }
-        }
-
-        processed.push({
-          id: `${emp.id}_${dateStr}`,
-          employeeId: emp.id,
-          date: dateStr,
-          firstPunch: firstPunchStr,
-          lastPunch: lastPunchStr,
-          workingHours: Number(workHours.toFixed(2)),
-          overtime: Number(overtime.toFixed(2)),
-          lateMinutes,
-          earlyMinutes,
-          shiftId: shift?.id,
-          shiftCode: shift?.id || 'DS',
-          shiftName: shift?.name || 'Day Shift',
-          shiftSource,
-          expectedHours: Number(shiftDuration.toFixed(2)),
-          status,
-          remarks: isPublicHoliday ? holidayName : undefined,
-          logs: validLogs,
-          rawLogs: dayPunchesAll.map(p => p.punchDatetime)
-        });
-      } else {
-        // Absent, Public Holiday, or Weekly Off
-        processed.push({
-          id: `${emp.id}_${dateStr}`,
-          employeeId: emp.id,
-          date: dateStr,
-          firstPunch: null,
-          lastPunch: null,
-          workingHours: 0,
-          overtime: 0,
-          lateMinutes: 0,
-          earlyMinutes: 0,
-          shiftId: shift?.id,
-          shiftCode: shift?.id || 'DS',
-          shiftName: shift?.name || 'Day Shift',
-          shiftSource,
-          expectedHours: Number(shiftDuration.toFixed(2)),
+          expectedHours: expectedHoursRounded,
           status: isPublicHoliday ? 'Public Holiday' : (isWeeklyOff ? 'Weekly Off' : 'Absent'),
           remarks: isPublicHoliday ? holidayName : undefined,
           logs: [],
           rawLogs: []
-        });
+        };
+      } else {
+        const candidatePunches: typeof sortedPunches = [];
+        if (prevList) for (let i = 0; i < prevList.length; i++) candidatePunches.push(prevList[i]);
+        if (curList) for (let i = 0; i < curList.length; i++) candidatePunches.push(curList[i]);
+        if (nextList) for (let i = 0; i < nextList.length; i++) candidatePunches.push(nextList[i]);
+
+        const rawDayPunches = candidatePunches.filter(p => p._time >= windowStart && p._time < windowEnd);
+
+        const dayPunchesAll = isPublicHoliday
+          ? rawDayPunches.filter(p => {
+              const pDate = extractPunchDateKey(p.punchDatetime);
+              if (pDate !== dateStr) return true;
+              return !isNightShiftOvernightOutPunch({
+                punchDatetime: p.punchDatetime,
+                employeeId: p.employeeId,
+                holidayMap: holidayMasterMap,
+                allPunches: candidatePunches,
+                employees,
+                shifts: settings.shifts,
+                shiftAssignments,
+              });
+            })
+          : rawDayPunches;
+
+        const hasZktOnHoliday =
+          isPublicHoliday && dayPunchesAll.some(p => (p.source || 'ZKTeco') === 'ZKTeco');
+        const dayPunches =
+          isPublicHoliday && holidayPolicy === 'prevent_overlaps' && hasZktOnHoliday
+            ? dayPunchesAll.filter(p => (p.source || 'ZKTeco') === 'ZKTeco')
+            : dayPunchesAll;
+
+        if (isPublicHoliday && isLockedHoliday) {
+          rec = {
+            id: `${emp.id}_${dateStr}`,
+            employeeId: emp.id,
+            date: dateStr,
+            firstPunch: null,
+            lastPunch: null,
+            workingHours: 0,
+            overtime: 0,
+            lateMinutes: 0,
+            earlyMinutes: 0,
+            shiftId: shift?.id,
+            shiftCode: shift?.id || 'DS',
+            shiftName: shift?.name || 'Day Shift',
+            shiftSource,
+            expectedHours: expectedHoursRounded,
+            status: 'Public Holiday',
+            remarks: holidayName,
+            logs: [],
+            rawLogs: dayPunchesAll.map(p => p.punchDatetime)
+          };
+        } else if (dayPunches.length > 0) {
+          const firstPunchObj = dayPunches[0];
+          const lastPunchObj = dayPunches[dayPunches.length - 1];
+
+          // Deduplicate logs within same window based on mergeTime using numeric _time
+          const validLogs: string[] = [];
+          let lastValidLogTime = 0;
+          for (let i = 0; i < dayPunches.length; i++) {
+            const p = dayPunches[i];
+            if (validLogs.length === 0) {
+              validLogs.push(p.punchDatetime);
+              lastValidLogTime = p._time;
+            } else if ((p._time - lastValidLogTime) / 60000 > mergeTime) {
+              validLogs.push(p.punchDatetime);
+              lastValidLogTime = p._time;
+            } else if (p.punchDatetime === lastPunchObj.punchDatetime) {
+              validLogs[validLogs.length - 1] = p.punchDatetime;
+              lastValidLogTime = p._time;
+            }
+          }
+
+          let firstPunchStr: string | null = null;
+          let lastPunchStr: string | null = null;
+          let firstPunchTimeMs = 0;
+          let lastPunchTimeMs = 0;
+
+          if (dayPunches.length === 1) {
+            const singlePunch = dayPunches[0];
+            const distToStart = Math.abs(singlePunch._time - expectedStartMs);
+            const distToEnd = Math.abs(singlePunch._time - expectedEndMs);
+
+            if (distToEnd < distToStart && distToEnd < 360 * 60000) {
+              firstPunchStr = null;
+              lastPunchStr = singlePunch.punchDatetime;
+              lastPunchTimeMs = singlePunch._time;
+            } else {
+              firstPunchStr = singlePunch.punchDatetime;
+              firstPunchTimeMs = singlePunch._time;
+              lastPunchStr = null;
+            }
+          } else {
+            firstPunchStr = firstPunchObj.punchDatetime;
+            firstPunchTimeMs = firstPunchObj._time;
+            lastPunchStr = lastPunchObj.punchDatetime;
+            lastPunchTimeMs = lastPunchObj._time;
+          }
+
+          let workHours = 0;
+          let overtime = 0;
+          let lateMinutes = 0;
+          let earlyMinutes = 0;
+          let status: ProcessedAttendance['status'] = 'Absent';
+
+          const threshold = emp.targetWorkingHours || shiftDuration || settings.overtimeThreshold || 8;
+          const isOtEligible = emp.otEligible !== false;
+
+          workHours = (lastPunchObj._time - firstPunchObj._time) / 3600000;
+
+          if (firstPunchStr && firstPunchTimeMs > lateLimitMs && shift?.id !== 'DS' && !isPublicHoliday) {
+            lateMinutes = Math.max(0, Math.trunc((firstPunchTimeMs - expectedStartMs) / 60000));
+          }
+
+          if (lastPunchStr && lastPunchTimeMs < expectedEndMs && shift?.id !== 'DS' && !isPublicHoliday) {
+            earlyMinutes = Math.max(0, Math.trunc((expectedEndMs - lastPunchTimeMs) / 60000));
+          }
+
+          const isSameOrSinglePunch = dayPunches.length === 1 || !firstPunchStr || !lastPunchStr || firstPunchObj._time === lastPunchObj._time;
+
+          if (isSameOrSinglePunch) {
+            status = isPublicHoliday ? 'Public Holiday' : (isWeeklyOff ? 'Weekly Off' : 'SPF');
+          } else if (isPublicHoliday && (workHours < 4 || holidayRecord?.allowWorkedPph === false)) {
+            status = 'Public Holiday';
+          } else if (isWeeklyOff && !isPublicHoliday && workHours < 4) {
+            status = 'Weekly Off';
+          } else if (workHours < 1 && !isWeeklyOff && !isPublicHoliday) {
+            status = 'SPF';
+          } else {
+            if (isPublicHoliday) {
+              status = 'PPH';
+              if (isOtEligible && workHours > threshold) {
+                overtime = workHours - threshold;
+              }
+            } else if (isWeeklyOff) {
+              status = 'PWO';
+              if (isOtEligible && workHours > threshold) {
+                overtime = workHours - threshold;
+              }
+            } else {
+              if (isOtEligible && workHours > threshold) {
+                overtime = workHours - threshold;
+              }
+              status = 'Present';
+              if (lateMinutes > 0) status = 'Late';
+              if (earlyMinutes > 0 && lateMinutes === 0) status = 'Early';
+            }
+          }
+
+          rec = {
+            id: `${emp.id}_${dateStr}`,
+            employeeId: emp.id,
+            date: dateStr,
+            firstPunch: firstPunchStr,
+            lastPunch: lastPunchStr,
+            workingHours: Number(workHours.toFixed(2)),
+            overtime: Number(overtime.toFixed(2)),
+            lateMinutes,
+            earlyMinutes,
+            shiftId: shift?.id,
+            shiftCode: shift?.id || 'DS',
+            shiftName: shift?.name || 'Day Shift',
+            shiftSource,
+            expectedHours: expectedHoursRounded,
+            status,
+            remarks: isPublicHoliday ? holidayName : undefined,
+            logs: validLogs,
+            rawLogs: dayPunchesAll.map(p => p.punchDatetime)
+          };
+        } else {
+          rec = {
+            id: `${emp.id}_${dateStr}`,
+            employeeId: emp.id,
+            date: dateStr,
+            firstPunch: null,
+            lastPunch: null,
+            workingHours: 0,
+            overtime: 0,
+            lateMinutes: 0,
+            earlyMinutes: 0,
+            shiftId: shift?.id,
+            shiftCode: shift?.id || 'DS',
+            shiftName: shift?.name || 'Day Shift',
+            shiftSource,
+            expectedHours: expectedHoursRounded,
+            status: isPublicHoliday ? 'Public Holiday' : (isWeeklyOff ? 'Weekly Off' : 'Absent'),
+            remarks: isPublicHoliday ? holidayName : undefined,
+            logs: [],
+            rawLogs: []
+          };
+        }
       }
+
+      processed.push(rec);
+      empProcessedList.push(rec);
     });
+
+    empRecordsGrouped.set(emp.id, empProcessedList);
   });
 
-  // Post-processing: Apply Sandwich Rule & Minimum 5 Working Days Requirement for Weekly Offs
+  // Post-processing: Apply Sandwich Rule for Weekly Offs using cached day names
   const validWorkedStatuses = new Set(['Present', 'Late', 'Early', 'On Time', 'PWO', 'PPH', 'Overtime', 'Public Holiday', 'Holiday']);
-  const empRecordsGrouped = new Map<string, ProcessedAttendance[]>();
-  processed.forEach(p => {
-    const list = empRecordsGrouped.get(p.employeeId) || [];
-    list.push(p);
-    empRecordsGrouped.set(p.employeeId, list);
-  });
 
   empRecordsGrouped.forEach((empRecords, empId) => {
     const emp = empMap.get(empId);
     const empWO = (emp?.weeklyOff || 'Sunday').trim().toLowerCase();
 
-    // Sort employee records ascending by date
-    empRecords.sort((a, b) => a.date.localeCompare(b.date));
+    // Already in ascending date order from allDatesList!
+    for (let idx = 0; idx < empRecords.length; idx++) {
+      const rec = empRecords[idx];
+      if (rec.status !== 'Weekly Off') continue;
 
-    empRecords.forEach((rec, idx) => {
-      if (rec.status === 'Weekly Off') {
-        const curDate = parseISO(rec.date);
+      let prevWorkingDayRec: ProcessedAttendance | undefined;
+      let nextWorkingDayRec: ProcessedAttendance | undefined;
 
-        // 1. Calculate valid worked days in the 7-day week (Mon-Sun)
-        const weekStartStr = format(startOfWeek(curDate, { weekStartsOn: 1 }), 'yyyy-MM-dd');
-        const weekEndStr = format(endOfWeek(curDate, { weekStartsOn: 1 }), 'yyyy-MM-dd');
-
-        const weekRecords = empRecords.filter(r => r.date >= weekStartStr && r.date <= weekEndStr);
-        const workedDaysInWeek = weekRecords.filter(r => validWorkedStatuses.has(r.status) || r.workingHours >= 4).length;
-
-        // 2. Sandwich Rule: Check working days immediately before and after the Weekly Off
-        let prevWorkingDayRec: ProcessedAttendance | undefined;
-        let nextWorkingDayRec: ProcessedAttendance | undefined;
-
-        // Search backward for the closest scheduled working day
-        for (let i = idx - 1; i >= 0; i--) {
-          const prev = empRecords[i];
-          const prevDayName = format(parseISO(prev.date), 'EEEE');
-          const isPrevScheduledWO = empWO.includes(prevDayName.toLowerCase()) || holidayMasterMap.has(prev.date);
-          if (!isPrevScheduledWO) {
-            prevWorkingDayRec = prev;
-            break;
-          }
-        }
-
-        // Search forward for the closest scheduled working day
-        for (let i = idx + 1; i < empRecords.length; i++) {
-          const next = empRecords[i];
-          const nextDayName = format(parseISO(next.date), 'EEEE');
-          const isNextScheduledWO = empWO.includes(nextDayName.toLowerCase()) || holidayMasterMap.has(next.date);
-          if (!isNextScheduledWO) {
-            nextWorkingDayRec = next;
-            break;
-          }
-        }
-
-        // Sandwich rule applies ONLY if both preceding and succeeding working day records exist and employee was absent on both
-        if (prevWorkingDayRec && nextWorkingDayRec) {
-          const isAbsentBefore = !validWorkedStatuses.has(prevWorkingDayRec.status) && prevWorkingDayRec.workingHours < 4;
-          const isAbsentAfter = !validWorkedStatuses.has(nextWorkingDayRec.status) && nextWorkingDayRec.workingHours < 4;
-
-          if (isAbsentBefore && isAbsentAfter) {
-            rec.status = 'Absent';
-          }
+      for (let i = idx - 1; i >= 0; i--) {
+        const prev = empRecords[i];
+        const prevDayName = dateInfoMap.get(prev.date)?.dayName || '';
+        const isPrevScheduledWO = empWO.includes(prevDayName) || holidayMasterMap.has(prev.date);
+        if (!isPrevScheduledWO) {
+          prevWorkingDayRec = prev;
+          break;
         }
       }
-    });
+
+      for (let i = idx + 1; i < empRecords.length; i++) {
+        const next = empRecords[i];
+        const nextDayName = dateInfoMap.get(next.date)?.dayName || '';
+        const isNextScheduledWO = empWO.includes(nextDayName) || holidayMasterMap.has(next.date);
+        if (!isNextScheduledWO) {
+          nextWorkingDayRec = next;
+          break;
+        }
+      }
+
+      if (prevWorkingDayRec && nextWorkingDayRec) {
+        const isAbsentBefore = !validWorkedStatuses.has(prevWorkingDayRec.status) && prevWorkingDayRec.workingHours < 4;
+        const isAbsentAfter = !validWorkedStatuses.has(nextWorkingDayRec.status) && nextWorkingDayRec.workingHours < 4;
+
+        if (isAbsentBefore && isAbsentAfter) {
+          rec.status = 'Absent';
+        }
+      }
+    }
   });
 
   return processed.sort((a, b) => b.date.localeCompare(a.date) || a.employeeId.localeCompare(b.employeeId));

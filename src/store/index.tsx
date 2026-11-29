@@ -221,7 +221,12 @@ const defaultSettings: Settings = {
   payrollConfig: DEFAULT_PAYROLL_CONFIG
 };
 
+const LIGHTWEIGHT_CACHE_KEYS = new Set(['settings', 'audit_date_range', 'zk_devices']);
+
 function loadCache<T>(key: string, fallback: T): T {
+  if (!LIGHTWEIGHT_CACHE_KEYS.has(key)) {
+    return fallback;
+  }
   try {
     const raw = localStorage.getItem(`hris_cache_${key}`);
     if (raw) {
@@ -237,6 +242,9 @@ function loadCache<T>(key: string, fallback: T): T {
 }
 
 function saveCache<T>(key: string, data: T) {
+  if (!LIGHTWEIGHT_CACHE_KEYS.has(key)) {
+    return;
+  }
   try {
     localStorage.setItem(`hris_cache_${key}`, JSON.stringify(data));
   } catch (e) {
@@ -580,7 +588,14 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     const startSync = async () => {
       try {
         setIsInitializing(true);
-        try { localStorage.removeItem('hris_cache_punches'); } catch {}
+        try {
+          for (let i = localStorage.length - 1; i >= 0; i--) {
+            const k = localStorage.key(i);
+            if (k && k.startsWith('hris_cache_') && !LIGHTWEIGHT_CACHE_KEYS.has(k.slice('hris_cache_'.length))) {
+              localStorage.removeItem(k);
+            }
+          }
+        } catch {}
 
         const boot = await fetchLocalBootstrap();
         if (!active) return;
@@ -1961,8 +1976,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
 
     const tId = toast.loading(
       fullRead
-        ? `Running full read on "${targetDev.name}" (${targetDev.ip}) into PunchLogs.db...`
-        : `Checking "${targetDev.name}" (${targetDev.ip}) & syncing punches to PunchLogs.db...`
+        ? `Running full read on "${targetDev.name}" (${targetDev.ip}) into Database.db...`
+        : `Checking "${targetDev.name}" (${targetDev.ip}) & syncing punches to Database.db...`
     );
     try {
       const response = await authFetch('/api/zk/fetch-device', {
@@ -2003,7 +2018,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         }
       } else {
         toast.warning(
-          resData?.error || feedbackMessage || `Device ${targetDev.name} is not connected on LAN; status logged in PunchLogs.db`,
+          resData?.error || feedbackMessage || `Device ${targetDev.name} is not connected on LAN; status logged in Database.db`,
           { id: tId }
         );
       }
@@ -2038,8 +2053,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const syncAllZkDevices = useCallback(async (fullRead = false) => {
     const tId = toast.loading(
       fullRead
-        ? 'Running full log download across all active ZKTeco terminals into PunchLogs.db...'
-        : 'Checking ZKTeco terminals for new punches & syncing to PunchLogs.db...'
+        ? 'Running full log download across all active ZKTeco terminals into Database.db...'
+        : 'Checking ZKTeco terminals for new punches & syncing to Database.db...'
     );
     try {
       const response = await authFetch('/api/zk/fetch-all', {
@@ -2112,7 +2127,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   }, [refreshZkTablesFromSqlite]);
 
   const reconcileSystemZkData = useCallback(async () => {
-    const tId = toast.loading('Reconciling Active Employees, mappings, and unmapped punches in PunchLogs.db...');
+    const tId = toast.loading('Reconciling Active Employees, mappings, and unmapped punches in Database.db...');
     try {
       const response = await authFetch('/api/zk/reconcile-system', {
         method: 'POST',
@@ -2156,7 +2171,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       // 1. Save mapping to Database.db
       await mapZkUser({ deviceUserId: cleanTargetId, employeeId });
 
-      // 2. Promote unmapped rows directly in PunchLogs.db via server reconciliation
+      // 2. Promote unmapped rows directly in Database.db via server reconciliation
       try {
         const reconRes = await authFetch('/api/zk/reconcile-system', {
           method: 'POST',
@@ -2166,7 +2181,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         if (reconRes.ok && reconData?.success) {
           await refreshZkTablesFromSqlite();
           toast.success(
-            `Mapped ${reconData.punchesAdded || 0} punches for biometric ID #${cleanTargetId} to ${emp?.name || employeeId} in PunchLogs.db`
+            `Mapped ${reconData.punchesAdded || 0} punches for biometric ID #${cleanTargetId} to ${emp?.name || employeeId} in Database.db`
           );
           return;
         }
@@ -2218,7 +2233,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           punchDatetime: punchDateTime,
           deviceId: p.deviceId,
           deviceName: p.deviceName || 'ZKTeco Device',
-          deviceIP: p.deviceIP || '192.168.117.200',
+          deviceIP: p.deviceIP || '192.168.117.204',
           deviceUserId: p.deviceUserId,
           verifyCode: (p as any).verifyCode ?? 0,
           workCode: (p as any).workCode ?? 0,
@@ -2252,7 +2267,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         return next;
       });
 
-      toast.success(`Mapped ${newPunchesToSave.length} punches to ${emp?.name || employeeId} and stored in PunchLogs.db`);
+      toast.success(`Mapped ${newPunchesToSave.length} punches to ${emp?.name || employeeId} and stored in Database.db`);
     } catch (e: any) {
       toast.error(e?.message || 'Failed to resolve unmapped punches');
     }
@@ -2346,7 +2361,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
             punchDatetime: punchDateTime,
             deviceId: item.p.deviceId || 'ZKTeco Device',
             deviceName: item.p.deviceName || 'ZKTeco Device',
-            deviceIP: item.p.deviceIP || '192.168.117.200',
+            deviceIP: item.p.deviceIP || '192.168.117.204',
             deviceUserId: item.p.deviceUserId,
             source: 'ZKTeco',
             syncTime: new Date().toISOString(),

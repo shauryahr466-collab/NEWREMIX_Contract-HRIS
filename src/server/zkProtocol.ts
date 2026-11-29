@@ -888,7 +888,7 @@ export async function testZkHardwareConnection(
 
   if (tryUdp) {
     const u0 = Date.now();
-    const udpSession = new ZkUdpSession(ip, port, Math.min(timeoutMs, 2000));
+    const udpSession = new ZkUdpSession(ip, port, Math.min(timeoutMs, 1500));
     try {
       await udpSession.connect(commKey);
       const freeSizes = await udpSession.getFreeSizes().catch(() => undefined);
@@ -916,8 +916,13 @@ export async function testZkHardwareConnection(
     }
   }
 
-  if (tryWeb) {
-    const webRes = await probeOrFetchViaWebHttp(ip, port, commKey, Math.min(timeoutMs, 2000), false);
+  const all4370TimedOut =
+    protocolMode === 'Auto' &&
+    attempts.length > 0 &&
+    attempts.every(a => !a.reachable && /timeout|EHOSTUNREACH|ENETUNREACH/i.test(String(a.error || '')));
+
+  if (tryWeb && !all4370TimedOut) {
+    const webRes = await probeOrFetchViaWebHttp(ip, port, commKey, Math.min(timeoutMs, 1500), false);
     attempts.push({
       protocol: `Web-HTTP-${port === 4370 || !port ? 80 : port}`,
       reachable: webRes.reachable,
@@ -1042,7 +1047,7 @@ export async function fetchZkHardwareData(
 
   if (tryUdp) {
     const u0 = Date.now();
-    const udpSession = new ZkUdpSession(ip, port, Math.min(timeoutMs, 2500));
+    const udpSession = new ZkUdpSession(ip, port, Math.min(timeoutMs, 1500));
     let disabled = false;
     try {
       await udpSession.connect(commKey);
@@ -1106,8 +1111,13 @@ export async function fetchZkHardwareData(
     }
   }
 
-  if (tryWeb) {
-    const webRes = await probeOrFetchViaWebHttp(ip, port, commKey, Math.min(timeoutMs, 2500), true);
+  const all4370TimedOut =
+    protocolMode === 'Auto' &&
+    attempts.length > 0 &&
+    attempts.every(a => !a.reachable && /timeout|EHOSTUNREACH|ENETUNREACH/i.test(String(a.error || '')));
+
+  if (tryWeb && !all4370TimedOut) {
+    const webRes = await probeOrFetchViaWebHttp(ip, port, commKey, Math.min(timeoutMs, 1500), true);
     attempts.push({
       protocol: `Web-HTTP-${port === 4370 || !port ? 80 : port}`,
       reachable: webRes.reachable,

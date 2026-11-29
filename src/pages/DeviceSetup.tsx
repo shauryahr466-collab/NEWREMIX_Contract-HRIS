@@ -166,7 +166,7 @@ export const DeviceSetup: React.FC = () => {
     commKey: number;
   }>({
     name: '',
-    ip: '192.168.117.200',
+    ip: '192.168.117.204',
     port: 4370,
     model: 'MB2000/ID',
     serialNumber: '',
@@ -543,7 +543,7 @@ export const DeviceSetup: React.FC = () => {
     setEditingDevice(null);
     setFormData({
       name: '',
-      ip: '192.168.117.200',
+      ip: '192.168.117.204',
       port: 4370,
       model: 'MB2000/ID',
       serialNumber: '',
@@ -939,7 +939,7 @@ export const DeviceSetup: React.FC = () => {
         <div className="grid grid-cols-2 sm:grid-cols-4 gap-4 flex-1">
           <div className="sm:border-r border-slate-100 dark:border-slate-800 pr-3">
             <span className="text-[11px] uppercase tracking-wider text-slate-500 font-semibold block">
-              PunchLogs.db Records
+              Database.db Punch Records
             </span>
             <span className="text-lg font-bold text-slate-900 dark:text-white tabular-nums">
               {(pollSummary?.totalInDatabase ?? pollSummary?.punchCount ?? punches.length).toLocaleString()}
@@ -1139,7 +1139,7 @@ export const DeviceSetup: React.FC = () => {
               </div>
               <div className="px-3 py-2 rounded-lg bg-indigo-50/70 dark:bg-indigo-950/20 border border-indigo-100 dark:border-indigo-900/40">
                 <span className="text-[10px] uppercase tracking-wider text-indigo-700 dark:text-indigo-400 font-semibold block">
-                  Stored in PunchLogs.db
+                  Stored in Database.db
                 </span>
                 <span className="text-sm font-bold text-indigo-700 dark:text-indigo-300 font-mono tabular-nums">
                   {summaryItem.totalInDatabase.toLocaleString()}

@@ -3,34 +3,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React from 'react';
+import React, { Suspense, lazy } from 'react';
 import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom';
 import { Layout } from './components/Layout';
-import { Dashboard } from './pages/Dashboard';
-import { Employees } from './pages/Employees';
-import { Import } from './pages/Import';
-import { Attendance } from './pages/Attendance';
-import AttendanceAuditor from './pages/AttendanceAuditor';
-import Overtime from './pages/Overtime';
-import SBL from './pages/SBL';
-import AuditLogs from './pages/AuditLogs';
-import ForceAttendance from './pages/ForceAttendance';
-import { Reports } from './pages/Reports';
-import { Payroll } from './pages/Payroll';
-import { DeviceSetup } from './pages/DeviceSetup';
-import { SettingsPage } from './pages/Settings';
-import { SalaryAnalysisPage } from './pages/SalaryAnalysisPage';
-import { MovementAttritionPage } from './pages/MovementAttritionPage';
-import { UserAccess } from './pages/UserAccess';
-import Recruitment from './pages/Recruitment';
-import Onboarding from './pages/Onboarding';
-import Performance from './pages/Performance';
-import Assets from './pages/Assets';
-import Helpdesk from './pages/Helpdesk';
-import Projects from './pages/Projects';
-import DocumentRequests from './pages/DocumentRequests';
-import Automations from './pages/Automations';
-import Integrations from './pages/Integrations';
 import { Login } from './pages/Login';
 import { StoreProvider, useAppStore } from './store';
 import { ActionStatusProvider } from './context/ActionStatusContext';
@@ -39,12 +14,50 @@ import { ErrorBoundary } from './components/ErrorBoundary';
 import { getInMemorySessionToken } from './lib/authSession';
 import { Toaster } from 'sonner';
 
+const Dashboard = lazy(() => import('./pages/Dashboard').then(m => ({ default: m.Dashboard })));
+const Employees = lazy(() => import('./pages/Employees').then(m => ({ default: m.Employees })));
+const Import = lazy(() => import('./pages/Import').then(m => ({ default: m.Import })));
+const Attendance = lazy(() => import('./pages/Attendance').then(m => ({ default: m.Attendance })));
+const AttendanceAuditor = lazy(() => import('./pages/AttendanceAuditor'));
+const Overtime = lazy(() => import('./pages/Overtime'));
+const SBL = lazy(() => import('./pages/SBL'));
+const AuditLogs = lazy(() => import('./pages/AuditLogs'));
+const ForceAttendance = lazy(() => import('./pages/ForceAttendance'));
+const Reports = lazy(() => import('./pages/Reports').then(m => ({ default: m.Reports })));
+const Payroll = lazy(() => import('./pages/Payroll').then(m => ({ default: m.Payroll })));
+const DeviceSetup = lazy(() => import('./pages/DeviceSetup').then(m => ({ default: m.DeviceSetup })));
+const SettingsPage = lazy(() => import('./pages/Settings').then(m => ({ default: m.SettingsPage })));
+const SalaryAnalysisPage = lazy(() => import('./pages/SalaryAnalysisPage').then(m => ({ default: m.SalaryAnalysisPage })));
+const MovementAttritionPage = lazy(() => import('./pages/MovementAttritionPage').then(m => ({ default: m.MovementAttritionPage })));
+const UserAccess = lazy(() => import('./pages/UserAccess').then(m => ({ default: m.UserAccess })));
+const Recruitment = lazy(() => import('./pages/Recruitment'));
+const Onboarding = lazy(() => import('./pages/Onboarding'));
+const Performance = lazy(() => import('./pages/Performance'));
+const Assets = lazy(() => import('./pages/Assets'));
+const Helpdesk = lazy(() => import('./pages/Helpdesk'));
+const Projects = lazy(() => import('./pages/Projects'));
+const DocumentRequests = lazy(() => import('./pages/DocumentRequests'));
+const Automations = lazy(() => import('./pages/Automations'));
+const Integrations = lazy(() => import('./pages/Integrations'));
+
+function RouteLoader() {
+  return (
+    <div className="flex items-center justify-center min-h-[240px] text-sm text-slate-500">
+      Loading module...
+    </div>
+  );
+}
+
 function AppContent() {
   const { user, isSuperAdmin, canAccessModule } = useAppStore();
 
   const isAuthenticated = Boolean(user && getInMemorySessionToken());
   const guard = (moduleKey: Parameters<typeof canAccessModule>[0], element: React.ReactElement) =>
-    canAccessModule(moduleKey) ? element : <Navigate to="/" replace />;
+    canAccessModule(moduleKey) ? (
+      <Suspense fallback={<RouteLoader />}>{element}</Suspense>
+    ) : (
+      <Navigate to="/" replace />
+    );
 
   return (
     <BrowserRouter>
@@ -57,7 +70,20 @@ function AppContent() {
           <Route path="*" element={<Navigate to="/login" replace />} />
         ) : (
           <Route path="/" element={<Layout />}>
-            <Route index element={canAccessModule('dashboard') ? <ErrorBoundary moduleName="Dashboard"><Dashboard /></ErrorBoundary> : <Navigate to="/attendance" replace />} />
+            <Route
+              index
+              element={
+                canAccessModule('dashboard') ? (
+                  <ErrorBoundary moduleName="Dashboard">
+                    <Suspense fallback={<RouteLoader />}>
+                      <Dashboard />
+                    </Suspense>
+                  </ErrorBoundary>
+                ) : (
+                  <Navigate to="/attendance" replace />
+                )
+              }
+            />
             <Route path="employees" element={guard('employees', <ErrorBoundary moduleName="Employee Directory"><Employees /></ErrorBoundary>)} />
             <Route path="recruitment" element={guard('recruitment', <ErrorBoundary moduleName="Recruitment"><Recruitment /></ErrorBoundary>)} />
             <Route path="onboarding" element={guard('onboarding', <ErrorBoundary moduleName="Onboarding & Offboarding"><Onboarding /></ErrorBoundary>)} />
@@ -81,7 +107,18 @@ function AppContent() {
             <Route path="automations" element={guard('automations', <ErrorBoundary moduleName="Automations & Alerts"><Automations /></ErrorBoundary>)} />
             <Route path="integrations" element={guard('integrations', <ErrorBoundary moduleName="Integrations & API"><Integrations /></ErrorBoundary>)} />
             <Route path="settings" element={guard('settings', <ErrorBoundary moduleName="Configuration"><SettingsPage /></ErrorBoundary>)} />
-            {isSuperAdmin && <Route path="user-access" element={<ErrorBoundary moduleName="User & Role Config"><UserAccess /></ErrorBoundary>} />}
+            {isSuperAdmin && (
+              <Route
+                path="user-access"
+                element={
+                  <ErrorBoundary moduleName="User & Role Config">
+                    <Suspense fallback={<RouteLoader />}>
+                      <UserAccess />
+                    </Suspense>
+                  </ErrorBoundary>
+                }
+              />
+            )}
             {isSuperAdmin && <Route path="admin" element={<Navigate to="/user-access" replace />} />}
             <Route path="*" element={<Navigate to="/" replace />} />
           </Route>

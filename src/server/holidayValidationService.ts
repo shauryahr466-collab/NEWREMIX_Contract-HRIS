@@ -369,16 +369,13 @@ export async function reconcileHolidaysAndPreventOverlapsInSqlite(options?: {
       try {
         createDatabaseBackup('before_holiday_overlap_reconcile');
       } catch {}
-      try {
-        _createPunchLogsBackupUnlocked('before_holiday_overlap_reconcile');
-      } catch {}
 
       const db = await getSqliteDb();
       const punchDb = await getPunchLogsDb();
       try { db.run('ROLLBACK'); } catch {}
-      try { punchDb.run('ROLLBACK'); } catch {}
+      if (punchDb !== db) { try { punchDb.run('ROLLBACK'); } catch {} }
       db.run('BEGIN TRANSACTION');
-      punchDb.run('BEGIN TRANSACTION');
+      if (punchDb !== db) punchDb.run('BEGIN TRANSACTION');
 
       const syncRes = syncHolidaysMasterTableInDb(db);
       const snapshot = loadSqliteAttendanceSnapshotData(db, punchDb);
@@ -434,12 +431,12 @@ export async function reconcileHolidaysAndPreventOverlapsInSqlite(options?: {
         date: now.slice(0, 10),
         field: 'Holiday Validation & Overlap Cleanup',
         oldValue: `${auditBefore.overlapConflictsCount} holiday conflicts`,
-        newValue: `${redundantPunchesRemoved} redundant punches removed from PunchLogs.db, ${syncRes.syncedCount} holidays synced`,
+        newValue: `${redundantPunchesRemoved} redundant punches removed from Database.db, ${syncRes.syncedCount} holidays synced`,
         changedBy: options?.reconcileByUser || 'System Admin',
         timestamp: now,
         changedAt: now,
         action: 'UPDATE',
-        remarks: 'Cross-referenced punch logs in PunchLogs.db with Public Holiday master database and pruned overlapping holiday punches.',
+        remarks: 'Cross-referenced punch logs in Database.db with Public Holiday master database and pruned overlapping holiday punches.',
       };
       const auditStmt = db.prepare(
         'INSERT INTO audit_logs (id, employee_id, date, data, created_at) VALUES (?, ?, ?, ?, ?)'
@@ -447,10 +444,10 @@ export async function reconcileHolidaysAndPreventOverlapsInSqlite(options?: {
       auditStmt.run([auditId, 'SYSTEM', now.slice(0, 10), JSON.stringify(auditPayload), now]);
       auditStmt.free();
 
-      punchDb.run('COMMIT');
+      if (punchDb !== db) punchDb.run('COMMIT');
       db.run('COMMIT');
-      savePunchLogsDb();
       saveSqliteDb();
+      if (punchDb !== db) savePunchLogsDb();
 
       return {
         holidaysSynced: syncRes.syncedCount,

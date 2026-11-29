@@ -776,9 +776,9 @@ export async function reconcileSystemDataInSqlite(): Promise<{
       let punchesAdded = 0;
 
       try { db.run('ROLLBACK'); } catch {}
-      try { punchDb.run('ROLLBACK'); } catch {}
+      if (punchDb !== db) { try { punchDb.run('ROLLBACK'); } catch {} }
       db.run('BEGIN TRANSACTION');
-      punchDb.run('BEGIN TRANSACTION');
+      if (punchDb !== db) punchDb.run('BEGIN TRANSACTION');
 
       // 1. Ensure all Active Employees have zk_user_mappings rows persisted in Database.db
       const mapStmt = db.prepare(`
@@ -943,10 +943,12 @@ export async function reconcileSystemDataInSqlite(): Promise<{
       updateUnmappedStmt.free();
 
       const stats = updateDeviceStatsFromSqlite(db, punchDb);
-      punchDb.run('COMMIT');
+      if (punchDb !== db) punchDb.run('COMMIT');
       db.run('COMMIT');
-      savePunchLogsDb();
-      saveSqliteDb();
+      if (mappingsCreated > 0 || punchesAdded > 0 || unmappedResolved > 0) {
+        saveSqliteDb();
+        if (punchDb !== db) savePunchLogsDb();
+      }
 
       return {
         success: true,
@@ -1706,7 +1708,7 @@ export async function pollSingleZkDeviceToSqlite(
         totalInDatabase: recon.totalSystemLogs,
         punchDbPath: getPunchLogsDbPath(),
         reachable: true,
-        message: `ADMS Push listener active for ${targetDev.name}; reconciled ${recon.activeEmployees} active employees & ${recon.totalSystemLogs} PunchLogs.db records.`
+        message: `ADMS Push listener active for ${targetDev.name}; reconciled ${recon.activeEmployees} active employees & ${recon.totalSystemLogs} Database.db records.`
       };
     }
 
@@ -1724,7 +1726,7 @@ export async function pollSingleZkDeviceToSqlite(
       targetDev.ip,
       Number(targetDev.port) || 4370,
       Number(targetDev.commKey) || 0,
-      3500,
+      2000,
       protocolMode,
       { knownLogCount, forceFullRead }
     );
@@ -1842,7 +1844,7 @@ export async function testAndStoreZkDeviceConnection(params: {
   return res;
 }
 
-export async function probeAllZkDevicesHealth(timeoutMs = 1500) {
+export async function probeAllZkDevicesHealth(timeoutMs = 1200) {
   const startTime = Date.now();
   const db = await getSqliteDb();
   const devices: any[] = [];
@@ -2234,9 +2236,9 @@ export async function getZkPollingSummaryFromSqlite() {
 
 export const VERIFIED_ZK_FLEET = [
   {
-    id: 'dev_main_192_168_117_200',
-    name: 'Time Office 1',
-    ip: '192.168.117.200',
+    id: 'dev_main_192_168_117_204',
+    name: 'Time Office 2',
+    ip: '192.168.117.204',
     port: 4370,
     model: 'MB2000/ID',
     serialNumber: 'BRC7233360063',
@@ -2259,7 +2261,7 @@ export const VERIFIED_ZK_FLEET = [
   },
   {
     id: 'dev_factory_192_168_117_201',
-    name: 'Time Office 3',
+    name: 'Time Office 1',
     ip: '192.168.117.201',
     port: 4370,
     model: 'MB2000/ID',
@@ -2332,9 +2334,9 @@ export async function replaceWithVerifiedZkFleetInSqlite() {
       const verifiedIds = new Set<string>(VERIFIED_ZK_FLEET.map(v => v.id));
 
       try { db.run('ROLLBACK'); } catch {}
-      try { punchDb.run('ROLLBACK'); } catch {}
+      if (punchDb !== db) { try { punchDb.run('ROLLBACK'); } catch {} }
       db.run('BEGIN TRANSACTION');
-      punchDb.run('BEGIN TRANSACTION');
+      if (punchDb !== db) punchDb.run('BEGIN TRANSACTION');
 
       // 1. Migrate legacy ID dev_office_192_168_13_7 -> dev_office_192_168_13_103 inside PunchLogs.db
       try {
@@ -2426,10 +2428,12 @@ export async function replaceWithVerifiedZkFleetInSqlite() {
       `);
 
       const legacyOffice = existingMap.get('dev_office_192_168_13_7');
+      const legacyMain200 = existingMap.get('dev_main_192_168_117_200');
       for (const spec of VERIFIED_ZK_FLEET) {
         const prev =
           existingMap.get(spec.id) ||
           (spec.id === 'dev_office_192_168_13_103' ? legacyOffice : undefined) ||
+          (spec.id === 'dev_main_192_168_117_204' ? legacyMain200 : undefined) ||
           {};
         const merged = {
           status: prev.status || 'online',
@@ -2447,10 +2451,10 @@ export async function replaceWithVerifiedZkFleetInSqlite() {
       upsertDev.free();
 
       const stats = updateDeviceStatsFromSqlite(db, punchDb);
-      punchDb.run('COMMIT');
+      if (punchDb !== db) punchDb.run('COMMIT');
       db.run('COMMIT');
-      savePunchLogsDb();
       saveSqliteDb();
+      if (punchDb !== db) savePunchLogsDb();
 
       const outRes = db.exec('SELECT data FROM zk_devices');
       const devices = outRes.length > 0
@@ -2561,8 +2565,8 @@ export async function readStoredPunchesFromSqlite(options: { deviceId?: string; 
     } catch (e: any) {
       return {
         success: false,
-        error: e?.message || 'PunchLogs.db read failed',
-        database: 'SQLite (PunchLogs.db)',
+        error: e?.message || 'Database.db punch read failed',
+        database: 'SQLite (Database.db)',
         dbPath: getPunchLogsDbPath(),
         punchDbPath: getPunchLogsDbPath(),
         totalAll: 0,
@@ -2573,7 +2577,7 @@ export async function readStoredPunchesFromSqlite(options: { deviceId?: string; 
 
     return {
       success: true,
-      database: 'SQLite (PunchLogs.db)',
+      database: 'SQLite (Database.db)',
       dbPath: getPunchLogsDbPath(),
       punchDbPath: getPunchLogsDbPath(),
       deviceId: filterDevId || 'ALL',
@@ -2587,50 +2591,140 @@ export async function readStoredPunchesFromSqlite(options: { deviceId?: string; 
 }
 
 export async function normalizeDefaultFleetNamesAndDirectionsInSqlite(): Promise<number> {
-  return withSqliteWriteLock(async () => {
-    const db = await getSqliteDb();
-    let updated = 0;
-    const now = new Date().toISOString();
-    try {
-      const devRes = db.exec('SELECT id, data FROM zk_devices');
-      if (devRes.length === 0) return 0;
+  return withSqliteWriteLock(() =>
+    withPunchLogsWriteLock(async () => {
+      const db = await getSqliteDb();
+      const punchDb = await getPunchLogsDb();
+      let updated = 0;
+      let punchUpdated = 0;
+      const now = new Date().toISOString();
+      try {
+        const devRes = db.exec('SELECT id, data FROM zk_devices');
+        if (devRes.length === 0) return 0;
 
-      try { db.run('ROLLBACK'); } catch {}
-      db.run('BEGIN TRANSACTION');
-      const upStmt = db.prepare('UPDATE zk_devices SET data = ?, updated_at = ? WHERE id = ?');
+        try { db.run('ROLLBACK'); } catch {}
+        if (punchDb !== db) { try { punchDb.run('ROLLBACK'); } catch {} }
+        db.run('BEGIN TRANSACTION');
+        if (punchDb !== db) punchDb.run('BEGIN TRANSACTION');
 
-      for (const r of devRes[0].values) {
-        const id = String(r[0]);
-        let d: any = {};
-        try { d = JSON.parse(String(r[1] || '{}')); } catch { continue; }
-        let dirty = false;
+        const upStmt = db.prepare('UPDATE zk_devices SET data = ?, updated_at = ? WHERE id = ?');
+        const insertNewStmt = db.prepare(`
+          INSERT INTO zk_devices (id, data, updated_at)
+          VALUES (?, ?, ?)
+          ON CONFLICT(id) DO UPDATE SET data=excluded.data, updated_at=excluded.updated_at
+        `);
+        const delOldStmt = db.prepare('DELETE FROM zk_devices WHERE id = ?');
 
-        if (id === 'dev_main_192_168_117_200' && d.name === 'Time Office 2') {
-          d.name = 'Time Office 1';
-          dirty = true;
+        for (const r of devRes[0].values) {
+          const id = String(r[0]);
+          let d: any = {};
+          try { d = JSON.parse(String(r[1] || '{}')); } catch { continue; }
+          let dirty = false;
+
+          // Migrate old 192.168.117.200 device -> Time Office 2 (192.168.117.204)
+          if (id === 'dev_main_192_168_117_200' || d.ip === '192.168.117.200') {
+            const migrated = {
+              ...d,
+              id: 'dev_main_192_168_117_204',
+              name: 'Time Office 2',
+              ip: '192.168.117.204',
+              deviceNumber: d.deviceNumber || 1,
+              commType: d.commType || 'Ethernet',
+              direction: d.direction || 'AUTO'
+            };
+            insertNewStmt.run(['dev_main_192_168_117_204', JSON.stringify(migrated), now]);
+            if (id !== 'dev_main_192_168_117_204') {
+              delOldStmt.run([id]);
+            }
+            updated++;
+            continue;
+          }
+
+          if (id === 'dev_main_192_168_117_204' && (d.name !== 'Time Office 2' || d.ip !== '192.168.117.204')) {
+            d.name = 'Time Office 2';
+            d.ip = '192.168.117.204';
+            dirty = true;
+          }
+
+          // Align 192.168.117.201 -> Time Office 1 (per live ZKT device directory)
+          if (id === 'dev_factory_192_168_117_201' && d.name !== 'Time Office 1') {
+            d.name = 'Time Office 1';
+            dirty = true;
+          }
+
+          if (id === 'dev_office_192_168_13_103' && d.name !== 'ISTS Office') {
+            d.name = 'ISTS Office';
+            dirty = true;
+          }
+
+          if (!d.direction) {
+            d.direction = 'AUTO';
+            dirty = true;
+          }
+          if (dirty) {
+            upStmt.run([JSON.stringify(d), now, id]);
+            updated++;
+          }
         }
-        if (id === 'dev_factory_192_168_117_201' && d.name === 'Time Office 1') {
-          d.name = 'Time Office 3';
-          dirty = true;
+
+        upStmt.free();
+        insertNewStmt.free();
+        delOldStmt.free();
+
+        // Migrate any historical PunchLogs.db references from dev_main_192_168_117_200 / .200 -> .204 safely
+        if (updated > 0) {
+          try {
+            const pRes = punchDb.exec("SELECT id, raw_data FROM punch_logs WHERE device_id = 'dev_main_192_168_117_200' OR device_ip = '192.168.117.200'");
+            if (pRes.length > 0 && pRes[0].values.length > 0) {
+              const upPunch = punchDb.prepare(
+                "UPDATE OR IGNORE punch_logs SET device_id = ?, device_name = ?, device_ip = ?, raw_data = ? WHERE id = ?"
+              );
+              for (const row of pRes[0].values) {
+                const pId = String(row[0]);
+                let pObj: any = {};
+                try { pObj = JSON.parse(String(row[1] || '{}')); } catch {}
+                pObj.deviceId = 'dev_main_192_168_117_204';
+                pObj.deviceName = 'Time Office 2';
+                pObj.deviceIP = '192.168.117.204';
+                upPunch.run(['dev_main_192_168_117_204', 'Time Office 2', '192.168.117.204', JSON.stringify(pObj), pId]);
+                punchUpdated += punchDb.getRowsModified();
+              }
+              upPunch.free();
+            }
+
+            const lRes = punchDb.exec("SELECT id, data FROM zk_sync_logs WHERE device_id = 'dev_main_192_168_117_200' OR device_ip = '192.168.117.200'");
+            if (lRes.length > 0 && lRes[0].values.length > 0) {
+              const upLog = punchDb.prepare(
+                'UPDATE zk_sync_logs SET device_id = ?, device_name = ?, device_ip = ?, data = ? WHERE id = ?'
+              );
+              for (const row of lRes[0].values) {
+                const lId = String(row[0]);
+                let lObj: any = {};
+                try { lObj = JSON.parse(String(row[1] || '{}')); } catch {}
+                lObj.deviceId = 'dev_main_192_168_117_204';
+                lObj.deviceName = 'Time Office 2';
+                lObj.deviceIP = '192.168.117.204';
+                upLog.run(['dev_main_192_168_117_204', 'Time Office 2', '192.168.117.204', JSON.stringify(lObj), lId]);
+                punchUpdated += punchDb.getRowsModified();
+              }
+              upLog.free();
+            }
+          } catch {}
         }
-        if (!d.direction) {
-          d.direction = 'AUTO';
-          dirty = true;
+
+        if (punchDb !== db) punchDb.run('COMMIT');
+        db.run('COMMIT');
+        if (updated > 0 || punchUpdated > 0) {
+          saveSqliteDb();
+          if (punchDb !== db && punchUpdated > 0) savePunchLogsDb();
         }
-        if (dirty) {
-          upStmt.run([JSON.stringify(d), now, id]);
-          updated++;
-        }
+      } catch {
+        if (punchDb !== db) { try { punchDb.run('ROLLBACK'); } catch {} }
+        try { db.run('ROLLBACK'); } catch {}
       }
-
-      upStmt.free();
-      db.run('COMMIT');
-      if (updated > 0) saveSqliteDb();
-    } catch {
-      try { db.run('ROLLBACK'); } catch {}
-    }
-    return updated;
-  });
+      return updated;
+    })
+  );
 }
 
 export async function getAttendanceLogsForExportFromSqlite(options: {

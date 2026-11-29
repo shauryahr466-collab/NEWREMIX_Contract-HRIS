@@ -12,6 +12,7 @@ import { authFetch } from '../lib/authSession';
 export function useZkSync() {
   const { isAdmin, refreshPunchesFromSqlite } = useAppStore();
   const lastDigestRef = useRef<string>('');
+  const bridgeSkipUntilRef = useRef<number>(0);
 
   useEffect(() => {
     if (!isAdmin) return;
@@ -21,16 +22,17 @@ export function useZkSync() {
       (window.location.hostname === 'localhost' || window.location.hostname === '127.0.0.1');
 
     const runHybridZkCycle = async () => {
-      if (isLocalHostBrowser) {
+      if (isLocalHostBrowser && Date.now() >= bridgeSkipUntilRef.current) {
         try {
           const controller = new AbortController();
-          const timer = setTimeout(() => controller.abort(), 1200);
+          const timer = setTimeout(() => controller.abort(), 500);
           const bridgeRes = await fetch('http://127.0.0.1:4375/bridge/pull', {
             signal: controller.signal
           });
           clearTimeout(timer);
 
           if (bridgeRes.ok) {
+            bridgeSkipUntilRef.current = 0;
             const payload = await bridgeRes.json();
             const devBatches = Array.isArray(payload?.devices) ? payload.devices : [];
             let pushedAny = false;
@@ -56,7 +58,8 @@ export function useZkSync() {
             }
           }
         } catch {
-          // Local bridge not active on this host
+          // Local bridge not active on this host — back off for 5 minutes
+          bridgeSkipUntilRef.current = Date.now() + 5 * 60 * 1000;
         }
       }
 
@@ -74,8 +77,8 @@ export function useZkSync() {
       }
     };
 
-    const initialTimer = setTimeout(runHybridZkCycle, 5000);
-    const interval = setInterval(runHybridZkCycle, 25 * 1000);
+    const initialTimer = setTimeout(runHybridZkCycle, 8000);
+    const interval = setInterval(runHybridZkCycle, 45 * 1000);
 
     return () => {
       clearTimeout(initialTimer);

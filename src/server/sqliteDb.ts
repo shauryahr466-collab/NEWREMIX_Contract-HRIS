@@ -1,6 +1,7 @@
 import fs from 'fs';
 import os from 'os';
 import path from 'path';
+import { AsyncLocalStorage } from 'async_hooks';
 import initSqlJs, { Database } from 'sql.js';
 
 let dbInstance: Database | null = null;
@@ -97,7 +98,7 @@ export function setRootFolder(newPath: string) {
   if (newPath && typeof newPath === 'string') {
     process.env.LOCAL_STORAGE_PATH = newPath.trim();
     process.env.LOCAL_DB_PATH = path.join(newPath.trim(), 'Database.db');
-    process.env.LOCAL_PUNCH_DB_PATH = path.join(newPath.trim(), 'PunchLogs.db');
+    delete process.env.LOCAL_PUNCH_DB_PATH;
     initLocalDirectories();
   }
 }
@@ -698,6 +699,42 @@ export async function getSqliteDb(): Promise<Database> {
       data TEXT NOT NULL DEFAULT '{}'
     );
 
+    CREATE TABLE IF NOT EXISTS punch_logs (
+      id TEXT PRIMARY KEY,
+      device_id TEXT NOT NULL DEFAULT '',
+      device_name TEXT NOT NULL DEFAULT '',
+      device_ip TEXT NOT NULL DEFAULT '',
+      employee_no TEXT NOT NULL DEFAULT '',
+      employee_id TEXT NOT NULL DEFAULT '',
+      employee_name TEXT NOT NULL DEFAULT '',
+      department TEXT NOT NULL DEFAULT '',
+      punch_datetime TEXT NOT NULL DEFAULT '',
+      verify_code INTEGER NOT NULL DEFAULT 0,
+      work_code INTEGER NOT NULL DEFAULT 0,
+      in_out_mode INTEGER NOT NULL DEFAULT 0,
+      direction TEXT NOT NULL DEFAULT 'AUTO',
+      source TEXT NOT NULL DEFAULT 'ZKTeco',
+      mapping_status TEXT NOT NULL DEFAULT 'mapped',
+      raw_data TEXT NOT NULL DEFAULT '{}',
+      created_at TEXT NOT NULL DEFAULT ''
+    );
+
+    CREATE TABLE IF NOT EXISTS punch_logs_meta (
+      key TEXT PRIMARY KEY,
+      value TEXT NOT NULL DEFAULT '',
+      updated_at TEXT NOT NULL DEFAULT ''
+    );
+
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_punch_logs_unique_event
+      ON punch_logs (device_id, employee_no, punch_datetime, verify_code, work_code);
+    CREATE INDEX IF NOT EXISTS idx_punch_logs_emp_dt ON punch_logs (employee_id, punch_datetime);
+    CREATE INDEX IF NOT EXISTS idx_punch_logs_empno_dt ON punch_logs (employee_no, punch_datetime);
+    CREATE INDEX IF NOT EXISTS idx_punch_logs_dev_dt ON punch_logs (device_id, punch_datetime);
+    CREATE INDEX IF NOT EXISTS idx_punch_logs_status ON punch_logs (mapping_status);
+    CREATE INDEX IF NOT EXISTS idx_punch_logs_dt ON punch_logs (punch_datetime);
+    CREATE INDEX IF NOT EXISTS idx_zk_sync_logs_created ON zk_sync_logs (created_at);
+    CREATE UNIQUE INDEX IF NOT EXISTS idx_unmapped_unique ON zk_unmapped_punches (device_id, device_user_id, punch_datetime);
+
     CREATE UNIQUE INDEX IF NOT EXISTS idx_punch_dedup ON attendance_punches (employee_id, punch_datetime, device_id);
     CREATE INDEX IF NOT EXISTS idx_punch_emp_datetime ON attendance_punches (employee_id, punch_datetime);
     CREATE INDEX IF NOT EXISTS idx_emp_dept ON employees (department);
@@ -721,12 +758,48 @@ export async function getSqliteDb(): Promise<Database> {
     CREATE INDEX IF NOT EXISTS idx_shift_assign_emp_date ON shift_assignments (employee_id, date);
   `;
 
+  const ensureUnifiedPunchColumns = (targetDb: Database) => {
+    const ensureCols = (tableName: string, cols: Array<{ name: string; def: string }>) => {
+      try {
+        const info = targetDb.exec(`PRAGMA table_info(${tableName})`);
+        const existing = new Set<string>();
+        if (info.length > 0) {
+          for (const r of info[0].values) existing.add(String(r[1] || ''));
+        }
+        for (const c of cols) {
+          if (!existing.has(c.name)) {
+            targetDb.run(`ALTER TABLE ${tableName} ADD COLUMN ${c.name} ${c.def}`);
+          }
+        }
+      } catch {}
+    };
+    ensureCols('zk_sync_logs', [
+      { name: 'device_id', def: "TEXT NOT NULL DEFAULT ''" },
+      { name: 'device_name', def: "TEXT NOT NULL DEFAULT ''" },
+      { name: 'device_ip', def: "TEXT NOT NULL DEFAULT ''" },
+      { name: 'status', def: "TEXT NOT NULL DEFAULT 'Successful'" },
+      { name: 'records_read', def: 'INTEGER NOT NULL DEFAULT 0' },
+      { name: 'new_records', def: 'INTEGER NOT NULL DEFAULT 0' },
+      { name: 'duplicates', def: 'INTEGER NOT NULL DEFAULT 0' },
+      { name: 'failed_records', def: 'INTEGER NOT NULL DEFAULT 0' },
+      { name: 'total_in_database', def: 'INTEGER NOT NULL DEFAULT 0' }
+    ]);
+    ensureCols('zk_unmapped_punches', [
+      { name: 'device_id', def: "TEXT NOT NULL DEFAULT ''" },
+      { name: 'device_user_id', def: "TEXT NOT NULL DEFAULT ''" },
+      { name: 'punch_datetime', def: "TEXT NOT NULL DEFAULT ''" }
+    ]);
+  };
+
   try {
+    ensureUnifiedPunchColumns(dbInstance);
     dbInstance.run(schemaSql);
+    ensureUnifiedPunchColumns(dbInstance);
   } catch (schemaErr) {
     console.warn('[SQLite] Schema setup error on existing instance, re-initializing clean database:', schemaErr);
     dbInstance = new SQL.Database();
     dbInstance.run(schemaSql);
+    ensureUnifiedPunchColumns(dbInstance);
   }
 
   // Auto-normalize any legacy 5-digit Excel serial dates in employees table to ISO YYYY-MM-DD
@@ -761,9 +834,176 @@ export async function getSqliteDb(): Promise<Database> {
     console.warn('[SQLite] Notice during employee joining_date auto-normalization:', migErr);
   }
 
+  // Unify any legacy PunchLogs.db data into single Database.db & remove PunchLogs.db cleanly
+  let unifiedChanged = false;
+  try {
+    const legacyPunchPath =
+      (process.env.LOCAL_PUNCH_DB_PATH && process.env.LOCAL_PUNCH_DB_PATH.trim()) ||
+      path.join(path.dirname(dbPath), 'PunchLogs.db');
+
+    if (fs.existsSync(legacyPunchPath) && path.resolve(legacyPunchPath) !== path.resolve(dbPath)) {
+      const pStats = fs.statSync(legacyPunchPath);
+      if (pStats.size > 0) {
+        let legacyDb: Database | null = null;
+        try {
+          legacyDb = new SQL.Database(fs.readFileSync(legacyPunchPath));
+          // 1. Copy punch_logs rows
+          try {
+            const pRows = legacyDb.exec(
+              'SELECT id, device_id, device_name, device_ip, employee_no, employee_id, employee_name, department, punch_datetime, verify_code, work_code, in_out_mode, direction, source, mapping_status, raw_data, created_at FROM punch_logs'
+            );
+            if (pRows.length > 0 && pRows[0].values.length > 0) {
+              const rows = pRows[0].values;
+              for (let off = 0; off < rows.length; off += 500) {
+                const slice = rows.slice(off, off + 500);
+                dbInstance.run('BEGIN TRANSACTION');
+                const stmt = dbInstance.prepare(`
+                  INSERT OR IGNORE INTO punch_logs (
+                    id, device_id, device_name, device_ip, employee_no, employee_id,
+                    employee_name, department, punch_datetime, verify_code, work_code,
+                    in_out_mode, direction, source, mapping_status, raw_data, created_at
+                  ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                `);
+                for (const r of slice) {
+                  stmt.run(r as any);
+                }
+                stmt.free();
+                dbInstance.run('COMMIT');
+              }
+              unifiedChanged = true;
+            }
+          } catch {
+            try { dbInstance.run('ROLLBACK'); } catch {}
+          }
+
+          // 2. Copy zk_sync_logs rows
+          try {
+            const lRows = legacyDb.exec(
+              'SELECT id, device_id, device_name, device_ip, status, records_read, new_records, duplicates, failed_records, total_in_database, data, created_at FROM zk_sync_logs'
+            );
+            if (lRows.length > 0 && lRows[0].values.length > 0) {
+              dbInstance.run('BEGIN TRANSACTION');
+              const stmt = dbInstance.prepare(`
+                INSERT OR IGNORE INTO zk_sync_logs (
+                  id, device_id, device_name, device_ip, status, records_read,
+                  new_records, duplicates, failed_records, total_in_database, data, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+              `);
+              for (const r of lRows[0].values) {
+                stmt.run(r as any);
+              }
+              stmt.free();
+              dbInstance.run('COMMIT');
+              unifiedChanged = true;
+            }
+          } catch {
+            try { dbInstance.run('ROLLBACK'); } catch {}
+          }
+
+          // 3. Copy zk_unmapped_punches rows
+          try {
+            const uRows = legacyDb.exec(
+              'SELECT id, device_id, device_user_id, punch_datetime, data, created_at FROM zk_unmapped_punches'
+            );
+            if (uRows.length > 0 && uRows[0].values.length > 0) {
+              dbInstance.run('BEGIN TRANSACTION');
+              const stmt = dbInstance.prepare(`
+                INSERT OR IGNORE INTO zk_unmapped_punches (
+                  id, device_id, device_user_id, punch_datetime, data, created_at
+                ) VALUES (?, ?, ?, ?, ?, ?)
+              `);
+              for (const r of uRows[0].values) {
+                stmt.run(r as any);
+              }
+              stmt.free();
+              dbInstance.run('COMMIT');
+              unifiedChanged = true;
+            }
+          } catch {
+            try { dbInstance.run('ROLLBACK'); } catch {}
+          }
+        } finally {
+          if (legacyDb) {
+            try { legacyDb.close(); } catch {}
+          }
+        }
+      }
+
+      if (unifiedChanged || !dbExists) {
+        saveSqliteDb();
+      }
+      // Remove legacy PunchLogs.db & sidecars cleanly after consolidation
+      for (const suffix of ['', '.tmp', '-wal', '-shm', '.corrupted']) {
+        const p = `${legacyPunchPath}${suffix}`;
+        if (fs.existsSync(p)) {
+          try { fs.unlinkSync(p); } catch {}
+        }
+      }
+      console.log(`[SQLite] Unified punch records into single Database.db and removed legacy PunchLogs.db`);
+    }
+
+    // Seed punch_logs from attendance_punches if punch_logs is still empty
+    const pCntRes = dbInstance.exec('SELECT COUNT(*) FROM punch_logs');
+    const pCnt = pCntRes.length > 0 ? Number(pCntRes[0].values?.[0]?.[0] || 0) : 0;
+    if (pCnt === 0) {
+      const legacyAttRes = dbInstance.exec('SELECT id, employee_id, punch_datetime, device_id, source, data, created_at FROM attendance_punches');
+      if (legacyAttRes.length > 0 && legacyAttRes[0].values.length > 0) {
+        const now = new Date().toISOString();
+        const rows = legacyAttRes[0].values;
+        for (let off = 0; off < rows.length; off += 500) {
+          const slice = rows.slice(off, off + 500);
+          dbInstance.run('BEGIN TRANSACTION');
+          const stmt = dbInstance.prepare(`
+            INSERT OR IGNORE INTO punch_logs (
+              id, device_id, device_name, device_ip, employee_no, employee_id,
+              employee_name, department, punch_datetime, verify_code, work_code,
+              in_out_mode, direction, source, mapping_status, raw_data, created_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          `);
+          for (const r of slice) {
+            const id = String(r[0] || '').trim();
+            const empId = String(r[1] || '').trim();
+            const dt = String(r[2] || '').trim().replace(' ', 'T');
+            const devId = String(r[3] || '').trim();
+            const src = String(r[4] || 'ZKTeco').trim();
+            let obj: any = {};
+            try { obj = r[5] ? JSON.parse(String(r[5])) : {}; } catch {}
+            const empNo = String(obj.employeeNo || obj.deviceUserId || empId).trim();
+            if (!id || !dt || !empNo) continue;
+            stmt.run([
+              id,
+              devId,
+              String(obj.deviceName || ''),
+              String(obj.deviceIP || ''),
+              empNo,
+              empId,
+              String(obj.employeeName || ''),
+              String(obj.department || ''),
+              dt,
+              Number(obj.verifyCode ?? obj.verifyMode ?? 0) || 0,
+              Number(obj.workCode ?? 0) || 0,
+              Number(obj.inOutMode ?? 0) || 0,
+              String(obj.direction || 'AUTO'),
+              String(obj.source || src || 'ZKTeco'),
+              empId ? 'mapped' : 'unmapped',
+              String(r[5] || '{}'),
+              String(r[6] || now)
+            ]);
+          }
+          stmt.free();
+          dbInstance.run('COMMIT');
+        }
+        unifiedChanged = true;
+      }
+    }
+  } catch (unifyErr) {
+    try { dbInstance.run('ROLLBACK'); } catch {}
+    console.warn('[SQLite] Legacy PunchLogs.db consolidation notice:', unifyErr);
+  }
+
   consolidateLegacyBackupFiles();
 
-  if (!dbExists || !loadedSuccessfully) {
+  if (!dbExists || !loadedSuccessfully || unifiedChanged) {
     saveSqliteDb();
   }
   return dbInstance;
@@ -848,14 +1088,13 @@ export function consolidateLegacyBackupFiles(): { removedCount: number; singleBa
   const root = getSanitizedRootFolder();
   const backupDir = path.join(root, 'Backups');
   const singleDbBackupPath = path.join(backupDir, 'Database_backup.db');
-  const singlePunchBackupPath = path.join(backupDir, 'PunchLogs_backup.db');
   let removedCount = 0;
 
   try {
-    // Clean up any leftover .tmp files in root directory
+    // Clean up any leftover .tmp files or deprecated PunchLogs.db artifacts in root directory
     if (fs.existsSync(root)) {
       for (const entry of fs.readdirSync(root)) {
-        if (entry.includes('.db.tmp')) {
+        if (entry.includes('.db.tmp') || entry === 'PunchLogs.db' || entry.startsWith('PunchLogs.db.')) {
           try {
             fs.unlinkSync(path.join(root, entry));
             removedCount++;
@@ -872,9 +1111,9 @@ export function consolidateLegacyBackupFiles(): { removedCount: number; singleBa
   try {
     const entries = fs.readdirSync(backupDir);
 
-    // Clean up stale .tmp files inside Backups/
+    // Clean up stale .tmp files and deprecated PunchLogs backup files inside Backups/
     for (const f of entries) {
-      if (f.includes('.tmp')) {
+      if (f.includes('.tmp') || f.startsWith('PunchLogs_backup')) {
         try {
           fs.unlinkSync(path.join(backupDir, f));
           removedCount++;
@@ -922,7 +1161,6 @@ export function consolidateLegacyBackupFiles(): { removedCount: number; singleBa
     };
 
     consolidatePrefix('Database_backup_', singleDbBackupPath, 'Database_backup.db');
-    consolidatePrefix('PunchLogs_backup_', singlePunchBackupPath, 'PunchLogs_backup.db');
 
     if (removedCount > 0) {
       console.log(`[SQLite Backup] Consolidated ${removedCount} old backup/temp files into single backup file(s) in ${backupDir}`);
@@ -1155,7 +1393,7 @@ export async function testRestoreBackupCopy(fileName: string): Promise<{
       fileName: safeName,
       quickCheck,
       employeesCount: safeCount('employees'),
-      punchesCount: safeCount('attendance_punches'),
+      punchesCount: safeCount('punch_logs') || safeCount('attendance_punches'),
       payrollRunsCount: safeCount('payroll_runs'),
       sizeBytes: stats.size
     };
@@ -1227,13 +1465,17 @@ export function saveSqliteDb() {
   }
 }
 
-// In-process serialized write lock to prevent simultaneous write transactions
+// In-process re-entrant serialized write lock to prevent simultaneous write transactions or nested deadlocks
 let writeLockPromise: Promise<unknown> = Promise.resolve();
+const sqliteWriteLockContext = new AsyncLocalStorage<boolean>();
 
 export function withSqliteWriteLock<T>(operation: () => Promise<T>): Promise<T> {
+  if (sqliteWriteLockContext.getStore() === true) {
+    return operation();
+  }
   const next = writeLockPromise.then(
-    () => operation(),
-    () => operation()
+    () => sqliteWriteLockContext.run(true, operation),
+    () => sqliteWriteLockContext.run(true, operation)
   );
   writeLockPromise = next.catch(() => {});
   return next;

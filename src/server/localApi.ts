@@ -560,7 +560,7 @@ localRouter.get('/status', async (req, res) => {
       internetRequired: false,
       rootFolder: isSuper ? root : 'Protected Local Storage',
       dbPath: isSuper ? getSqliteDbPath() : 'Database.db',
-      punchDbPath: isSuper ? getPunchLogsDbPath() : 'PunchLogs.db',
+      punchDbPath: isSuper ? getSqliteDbPath() : 'Database.db',
       stats: {
         employees: empCount,
         punches: punchCount,
@@ -636,8 +636,10 @@ function readTableFromDb(db: any, punchDb: any, table: string): any[] {
           const workCode = Number(colObj.work_code ?? parsedData?.workCode ?? 0) || 0;
           const inOutMode = Number(colObj.in_out_mode ?? parsedData?.inOutMode ?? 0) || 0;
           const direction = String(colObj.direction || parsedData?.direction || 'AUTO');
+          const cleanParsed = parsedData ? { ...parsedData } : {};
+          delete (cleanParsed as any).rawFields;
           return {
-            ...(parsedData || {}),
+            ...cleanParsed,
             id: String(colObj.id || parsedData?.id || `${empId}_${rawDt}`),
             employeeId: empId,
             employeeNo: empNo,
@@ -1915,7 +1917,7 @@ localRouter.post('/data/:table', async (req, res) => {
         verified,
         verificationStatus,
         transaction: 'COMMITTED',
-        dbPath: isSuper ? dbPath : (isPunchDbTable ? 'PunchLogs.db' : 'Database.db'),
+        dbPath: isSuper ? dbPath : 'Database.db',
         table: sqlTable,
         timestamp: now,
         version: itemsToVerify.length === 1 ? itemsToVerify[0]?._version : undefined,
@@ -2092,7 +2094,7 @@ localRouter.post('/data/:table/delete', async (req, res) => {
         verified,
         verificationStatus: verified ? 'PASSED' : 'FAILED',
         transaction: 'COMMITTED',
-        dbPath: isSuperAdminUser(authUser) ? dbPath : (isPunchDbTable ? 'PunchLogs.db' : 'Database.db'),
+        dbPath: isSuperAdminUser(authUser) ? dbPath : 'Database.db',
         timestamp: now
       });
     } catch (error: any) {
@@ -2171,7 +2173,7 @@ localRouter.get('/verify-db', async (req, res) => {
       integrityCheck: integrity,
       punchLogsIntegrityCheck: punchLogsIntegrity,
       databasePath: isSuper ? dbPath : 'Database.db',
-      punchDbPath: isSuper ? punchDbPath : 'PunchLogs.db',
+      punchDbPath: isSuper ? dbPath : 'Database.db',
       rootFolder: isSuper ? getSanitizedRootFolder() : 'Protected Local Storage',
       tableCounts: counts,
       timestamp: new Date().toISOString()
@@ -2413,7 +2415,7 @@ localRouter.get('/system-health', async (req, res) => {
       dbFileSizeBytes,
       dbFileSizeFormatted: `${(dbFileSizeBytes / (1024 * 1024)).toFixed(2)} MB`,
       dbLastModified,
-      punchDbFilePath: isSuper ? punchDbPath : 'PunchLogs.db',
+      punchDbFilePath: isSuper ? dbPath : 'Database.db',
       punchDbFileSizeBytes,
       punchDbFileSizeFormatted: `${(punchDbFileSizeBytes / (1024 * 1024)).toFixed(2)} MB`,
       punchDbLastModified,
@@ -3528,8 +3530,8 @@ localRouter.post('/import-excel', async (req, res) => {
           duplicatesSkipped,
           holidayOverlapsSkipped: validationRes.rejectedOverlaps.length,
           conflicts: validationRes.conflicts,
-          punchDbPath: isSuperAdminUser(authUser) ? getPunchLogsDbPath() : 'PunchLogs.db',
-          message: `Successfully imported ${importedCount} punch records into PunchLogs.db (${duplicatesSkipped} duplicates skipped, ${validationRes.rejectedOverlaps.length} holiday overlaps prevented).`
+          punchDbPath: isSuperAdminUser(authUser) ? getSqliteDbPath() : 'Database.db',
+          message: `Successfully imported ${importedCount} punch records into Database.db (${duplicatesSkipped} duplicates skipped, ${validationRes.rejectedOverlaps.length} holiday overlaps prevented).`
         });
       }
 

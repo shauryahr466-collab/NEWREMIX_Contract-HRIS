@@ -3,10 +3,11 @@ import { createServer as createViteServer } from 'vite';
 import path from 'path';
 import fs from 'fs';
 import zlib from 'zlib';
+import { exec } from 'child_process';
 import dotenv from 'dotenv';
 import { localRouter } from './src/server/localApi.js';
 import { getSqliteDb, getSqliteDbPath } from './src/server/sqliteDb.js';
-import { getPunchLogsDb, getPunchLogsDbPath } from './src/server/punchLogsDb.js';
+import { getPunchLogsDb } from './src/server/punchLogsDb.js';
 import {
   zkPollingState,
   getZkPollingSummaryFromSqlite,
@@ -55,7 +56,11 @@ import {
   validateIncomingPunchesAgainstDb,
 } from './src/server/holidayValidationService.js';
 
-dotenv.config();
+process.env.DOTENV_CONFIG_QUIET = 'true';
+const dotEnvPath = path.join(process.cwd(), '.env');
+if (fs.existsSync(dotEnvPath)) {
+  dotenv.config({ path: dotEnvPath, quiet: true } as any);
+}
 
 async function startServer() {
   const app = express();
@@ -65,7 +70,7 @@ async function startServer() {
   app.set('trust proxy', true);
   app.disable('x-powered-by');
 
-  // Lightweight gzip compression for JSON & text payloads over LAN / Caddy
+  // Lightweight non-blocking async gzip compression for JSON payloads over LAN / Caddy
   app.use((req, res, next) => {
     const acceptEncoding = String(req.headers['accept-encoding'] || '');
     if (!acceptEncoding.includes('gzip')) {
@@ -75,14 +80,20 @@ async function startServer() {
     res.json = (body: any) => {
       try {
         const jsonStr = JSON.stringify(body);
-        if (jsonStr.length < 1024) {
+        if (jsonStr.length < 2048) {
           return origJson(body);
         }
-        const gz = zlib.gzipSync(Buffer.from(jsonStr, 'utf8'));
-        res.setHeader('Content-Type', 'application/json; charset=utf-8');
-        res.setHeader('Content-Encoding', 'gzip');
-        res.setHeader('Vary', 'Accept-Encoding');
-        return res.send(gz);
+        zlib.gzip(Buffer.from(jsonStr, 'utf8'), { level: 1 }, (err, gz) => {
+          if (err || res.headersSent) {
+            if (!res.headersSent) return origJson(body);
+            return;
+          }
+          res.setHeader('Content-Type', 'application/json; charset=utf-8');
+          res.setHeader('Content-Encoding', 'gzip');
+          res.setHeader('Vary', 'Accept-Encoding');
+          res.send(gz);
+        });
+        return res;
       } catch {
         return origJson(body);
       }
@@ -99,9 +110,7 @@ async function startServer() {
     res.status(200).json({
       status: 'ok',
       database: 'SQLite',
-      dbPath: getSqliteDbPath(),
-      punchDatabase: 'PunchLogs.db',
-      punchDbPath: getPunchLogsDbPath()
+      dbPath: getSqliteDbPath()
     });
   });
 
@@ -451,8 +460,8 @@ async function startServer() {
         return res.json({
           ...pollRes,
           database: 'SQLite',
-          punchDbPath: getPunchLogsDbPath(),
-          message: `Read-Only Collector Mode active: scanned PunchLogs.db snapshot (${pollRes.punchCount} total punches${pollRes.changed ? `, ${pollRes.delta} new detected` : ', up to date'}).`
+          punchDbPath: getSqliteDbPath(),
+          message: `Read-Only Collector Mode active: scanned Database.db snapshot (${pollRes.punchCount} total punches${pollRes.changed ? `, ${pollRes.delta} new detected` : ', up to date'}).`
         });
       }
       const totalNew = 'totalNew' in pollRes ? Number(pollRes.totalNew || 0) : 0;
@@ -462,7 +471,7 @@ async function startServer() {
         ...pollRes,
         database: 'SQLite',
         dbPath: getSqliteDbPath(),
-        punchDbPath: getPunchLogsDbPath(),
+        punchDbPath: getSqliteDbPath(),
         totalDup,
         totalInDatabase: totalInDb,
         message: 'skippedBusy' in pollRes && pollRes.skippedBusy
@@ -492,8 +501,8 @@ async function startServer() {
           newRecords: obs.delta,
           duplicates: 0,
           punchCount: obs.punchCount,
-          punchDbPath: getPunchLogsDbPath(),
-          message: `Read-Only Collector Mode active: observed ${obs.punchCount} PunchLogs.db records without overwriting raw punch tables.`
+          punchDbPath: getSqliteDbPath(),
+          message: `Read-Only Collector Mode active: observed ${obs.punchCount} Database.db records without overwriting raw punch tables.`
         });
       }
       const result = await pollSingleZkDeviceToSqlite(target, mode || 'Single Device Sync', { fullRead: Boolean(fullRead) });
@@ -501,7 +510,7 @@ async function startServer() {
         ...result,
         database: 'SQLite',
         dbPath: getSqliteDbPath(),
-        punchDbPath: getPunchLogsDbPath()
+        punchDbPath: getSqliteDbPath()
       });
     } catch (e: any) {
       return res.status(500).json({ success: false, error: e.message || 'Device poll failed' });
@@ -555,7 +564,7 @@ async function startServer() {
           ...result,
           database: 'SQLite',
           dbPath: getSqliteDbPath(),
-          punchDbPath: getPunchLogsDbPath(),
+          punchDbPath: getSqliteDbPath(),
           storedInSqlite: stored.totalMatched,
           latestStoredPunches: stored.punches
         });
@@ -566,7 +575,7 @@ async function startServer() {
         ...pollRes,
         database: 'SQLite',
         dbPath: getSqliteDbPath(),
-        punchDbPath: getPunchLogsDbPath(),
+        punchDbPath: getSqliteDbPath(),
         storedInSqlite: stored.totalAll,
         latestStoredPunches: stored.punches
       });
@@ -609,7 +618,7 @@ async function startServer() {
         ...recon,
         database: 'SQLite',
         dbPath: getSqliteDbPath(),
-        punchDbPath: getPunchLogsDbPath(),
+        punchDbPath: getSqliteDbPath(),
         message: `System reconciliation complete: ${recon.mappingsCreated} mappings synced, ${recon.unmappedResolved} unmapped resolved, ${recon.punchesAdded} punches stored across ${recon.activeEmployees} active employees.`
       });
     } catch (e: any) {
@@ -702,8 +711,7 @@ async function startServer() {
         ...result,
         database: 'SQLite',
         dbPath: getSqliteDbPath(),
-        punchDbPath: getPunchLogsDbPath(),
-        message: `Scanned ${result.filesScanned} file(s) in Watch Folder: ${result.newRecords} new punches stored in PunchLogs.db (${result.duplicates} duplicates skipped).`
+        message: `Scanned ${result.filesScanned} file(s) in Watch Folder: ${result.newRecords} new punches stored in Database.db (${result.duplicates} duplicates skipped).`
       });
     } catch (e: any) {
       return res.status(500).json({ success: false, error: e.message || 'Watch folder scan failed' });
@@ -733,7 +741,6 @@ async function startServer() {
         ...ingested,
         database: 'SQLite',
         dbPath: getSqliteDbPath(),
-        punchDbPath: getPunchLogsDbPath(),
         message: `Synchronization completed successfully. ${ingested.newRecords} new records inserted and ${ingested.duplicates} duplicate records skipped.`
       });
     } catch (e: any) {
@@ -850,7 +857,6 @@ async function startServer() {
         ...result,
         database: 'SQLite',
         dbPath: getSqliteDbPath(),
-        punchDbPath: getPunchLogsDbPath(),
         message: `Synchronization completed successfully. ${result.newRecords} new records inserted and ${result.duplicates} duplicate records skipped.`
       });
     } catch (error: any) {
@@ -965,6 +971,7 @@ async function startServer() {
     fs.existsSync(path.join(distPath, 'index.html'));
 
   if (isProduction) {
+    await getSqliteDb().catch((e) => console.warn('[SQLite] Pre-warm notice:', e));
     app.use('/assets', express.static(path.join(distPath, 'assets'), { maxAge: '7d', immutable: true }));
     app.use(express.static(distPath, { maxAge: '1h' }));
     app.get('*', (_req, res) => {
@@ -972,16 +979,30 @@ async function startServer() {
       res.sendFile(path.join(distPath, 'index.html'));
     });
   } else {
-    const vite = await createViteServer({
-      server: { middlewareMode: true },
-      appType: 'spa',
-    });
+    const [, vite] = await Promise.all([
+      getSqliteDb().catch((e) => console.warn('[SQLite] Pre-warm notice:', e)),
+      createViteServer({
+        server: { middlewareMode: true },
+        appType: 'spa',
+      })
+    ]);
     app.use(vite.middlewares);
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Server running on http://localhost:${PORT} (HRIS: ${getSqliteDbPath()}, PunchLogs: ${getPunchLogsDbPath()})`);
-  });
+  const onListening = () => {
+    console.log(`Server running on http://localhost:${PORT} (SQLite DB: ${getSqliteDbPath()})`);
+    if (process.env.OPEN_BROWSER === 'true' && process.platform === 'win32') {
+      exec(`start "" "http://localhost:${PORT}"`, () => {});
+    }
+  };
+
+  const bindHost = process.env.HOST && process.env.HOST.trim();
+  if (bindHost) {
+    app.listen(PORT, bindHost, onListening);
+  } else {
+    // Dual-stack bind (::) accepts both IPv6 localhost (::1) and IPv4 (127.0.0.1 / LAN) without Windows timeout delays
+    app.listen(PORT, onListening);
+  }
 }
 
 startServer();

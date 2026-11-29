@@ -48,6 +48,19 @@ export interface SystemHealthMetrics {
   recentSystemErrors: Array<{ timestamp: string; module: string; message: string }>;
   punchMode: string;
   uptimeSeconds: number;
+  readOnlyConnector?: {
+    service: string;
+    readOnlyEnforced: boolean;
+    pragmaQueryOnly: boolean;
+    snapshotVersion: string | null;
+    snapshotLoadedAt: string | null;
+    activeReads: number;
+    peakConcurrentReads: number;
+    totalReadsServed: number;
+    cacheHits: number;
+    snapshotReloads: number;
+    blockedWriteAttempts: number;
+  };
 }
 
 export async function fetchLocalStatus(): Promise<LocalStatus | null> {
@@ -135,6 +148,8 @@ export interface LocalSaveResult {
   error?: string;
   conflict?: boolean;
   conflictData?: any;
+  readOnlyProtected?: boolean;
+  code?: string;
   holidayValidation?: {
     rejectedCount: number;
     conflicts: any[];
@@ -191,6 +206,8 @@ export async function saveLocalTableDetailed<T>(
         affectedCount: 0,
         table: table,
         timestamp: new Date().toISOString(),
+        readOnlyProtected: Boolean(result?.readOnlyProtected),
+        code: result?.code,
         error: result.error || 'Failed to save to database'
       };
     }
@@ -242,6 +259,8 @@ export async function deleteLocalTableDetailed(table: string, ids: string[]): Pr
         dbPath: 'Database.db',
         affectedCount: 0,
         timestamp: new Date().toISOString(),
+        readOnlyProtected: Boolean(result?.readOnlyProtected),
+        code: result?.code,
         error: result.error || 'Failed to delete records'
       };
     }
@@ -320,15 +339,37 @@ export async function setZkCollectorModeApi(allowDirectWrite: boolean) {
   }
 }
 
-export async function purgeLocalTable(table: string): Promise<boolean> {
+export async function purgeLocalTableDetailed(table: string): Promise<{
+  ok: boolean;
+  status: number;
+  readOnlyProtected?: boolean;
+  code?: string;
+  error?: string;
+}> {
   try {
     const res = await authFetch(`/api/local/data/${table}/purge`, {
       method: 'POST'
     });
-    return res.ok;
-  } catch {
-    return false;
+    const body = await res.json().catch(() => ({}));
+    return {
+      ok: res.ok,
+      status: res.status,
+      readOnlyProtected: Boolean(body?.readOnlyProtected),
+      code: body?.code,
+      error: body?.error
+    };
+  } catch (e: any) {
+    return {
+      ok: false,
+      status: 0,
+      error: e?.message || 'Network error'
+    };
   }
+}
+
+export async function purgeLocalTable(table: string): Promise<boolean> {
+  const res = await purgeLocalTableDetailed(table);
+  return res.ok;
 }
 
 export async function uploadLocalDocument(params: {

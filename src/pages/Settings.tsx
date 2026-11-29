@@ -36,7 +36,8 @@ const SETTINGS_SECTIONS: Array<{
 export function SettingsPage() {
   const {
     settings, setSettings, employees, setEmployees, punches, setPunches,
-    shiftAssignments, setShiftAssignments, clearAllData
+    shiftAssignments, setShiftAssignments, clearAllData,
+    liveBridgeUrl, liveBridgeIntervalSec, setLiveBridgeUrl, setLiveBridgeIntervalSec
   } = useAppStore();
   const { executeWithStatus } = useActionStatus();
 
@@ -112,7 +113,16 @@ export function SettingsPage() {
       async (updateProgress) => {
         setIsSaving(true);
         updateProgress({ percent: 50, message: 'Writing global settings to SQLite...' });
-        await setSettings(localSettings);
+        const bridgeCandidate = (localSettings.zkBridgeUrl || liveBridgeUrl || 'http://localhost:8000').trim();
+        await setLiveBridgeUrl(bridgeCandidate);
+        if (typeof localSettings.zkBridgePollIntervalSec === 'number') {
+          await setLiveBridgeIntervalSec(localSettings.zkBridgePollIntervalSec);
+        }
+        await setSettings({
+          ...localSettings,
+          zkBridgeUrl: bridgeCandidate.replace(/\/+$/, ''),
+          zkBridgePollIntervalSec: localSettings.zkBridgePollIntervalSec ?? liveBridgeIntervalSec
+        });
         setIsSaving(false);
 
         return {
@@ -822,6 +832,35 @@ export function SettingsPage() {
                       onChange={(e) => setLocalSettings({ ...localSettings, duplicateMergeTime: Number(e.target.value) })}
                       className="tabular-nums"
                     />
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label className="text-[11px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider block">
+                      Python Live Sync Bridge URL
+                    </label>
+                    <Input
+                      type="url"
+                      placeholder="http://localhost:8000"
+                      value={localSettings.zkBridgeUrl ?? liveBridgeUrl}
+                      onChange={(e) => setLocalSettings({ ...localSettings, zkBridgeUrl: e.target.value })}
+                      className="font-mono text-xs"
+                    />
+                  </div>
+
+                  <div className="space-y-1.5">
+                    <label className="text-[11px] font-bold text-slate-500 dark:text-slate-400 uppercase tracking-wider block">
+                      Live Bridge Polling Interval
+                    </label>
+                    <select
+                      value={localSettings.zkBridgePollIntervalSec ?? liveBridgeIntervalSec}
+                      onChange={(e) => setLocalSettings({ ...localSettings, zkBridgePollIntervalSec: Number(e.target.value) })}
+                      className="w-full h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-800 text-xs font-semibold text-slate-800 dark:text-slate-200 focus:outline-none focus:ring-2 focus:ring-primary/20 focus:border-primary"
+                    >
+                      <option value={5}>5 seconds (Real-time)</option>
+                      <option value={10}>10 seconds (Standard)</option>
+                      <option value={30}>30 seconds (Balanced)</option>
+                      <option value={0}>Manual Only</option>
+                    </select>
                   </div>
                 </div>
 

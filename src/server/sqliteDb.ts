@@ -514,12 +514,24 @@ export async function getSqliteDb(): Promise<Database> {
 
     CREATE TABLE IF NOT EXISTS zk_sync_logs (
       id TEXT PRIMARY KEY,
+      device_id TEXT NOT NULL DEFAULT '',
+      device_name TEXT NOT NULL DEFAULT '',
+      device_ip TEXT NOT NULL DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'Successful',
+      records_read INTEGER NOT NULL DEFAULT 0,
+      new_records INTEGER NOT NULL DEFAULT 0,
+      duplicates INTEGER NOT NULL DEFAULT 0,
+      failed_records INTEGER NOT NULL DEFAULT 0,
+      total_in_database INTEGER NOT NULL DEFAULT 0,
       data TEXT NOT NULL DEFAULT '{}',
       created_at TEXT
     );
 
     CREATE TABLE IF NOT EXISTS zk_unmapped_punches (
       id TEXT PRIMARY KEY,
+      device_id TEXT NOT NULL DEFAULT '',
+      device_user_id TEXT NOT NULL DEFAULT '',
+      punch_datetime TEXT NOT NULL DEFAULT '',
       data TEXT NOT NULL DEFAULT '{}',
       created_at TEXT
     );
@@ -1011,50 +1023,12 @@ export async function getSqliteDb(): Promise<Database> {
 
 /**
  * 100% Read-Only SQLite Snapshot Reader.
- * Reads directly from physical Database.db on disk whenever file mtime/size changes
- * and NEVER exports, saves, or mutates Database.db.
+ * Delegates to ReadOnlyPunchConnectorService (PRAGMA query_only=ON + SQL statement proxy +
+ * single-flight snapshot reload) so high-load reads never contend on disk or acquire write handles.
  */
-export async function withReadOnlySqliteSnapshot<T>(operation: (db: Database) => T): Promise<T> {
-  const dbPath = getSqliteDbPath();
-
-  if (!fs.existsSync(dbPath)) {
-    // Fallback to initialized schema view if DB file has not been created yet, without forcing disk writes if avoidable
-    const db = await getSqliteDb();
-    return operation(db);
-  }
-
-  try {
-    const stats = fs.statSync(dbPath);
-    if (stats.size > 0) {
-      const needsReload =
-        !roDbInstance ||
-        roDbPath !== dbPath ||
-        roDbMtimeMs !== stats.mtimeMs ||
-        roDbSize !== stats.size;
-
-      if (needsReload) {
-        const SQL = await initSqlJs();
-        const fileBuffer = fs.readFileSync(dbPath);
-        const candidate = new SQL.Database(fileBuffer);
-        if (roDbInstance) {
-          try { roDbInstance.close(); } catch {}
-        }
-        roDbInstance = candidate;
-        roDbPath = dbPath;
-        roDbMtimeMs = stats.mtimeMs;
-        roDbSize = stats.size;
-      }
-
-      if (roDbInstance) {
-        return operation(roDbInstance);
-      }
-    }
-  } catch (err) {
-    console.warn('[SQLite Read-Only Snapshot] Falling back cleanly:', err);
-  }
-
-  const db = await getSqliteDb();
-  return operation(db);
+export async function withReadOnlySqliteSnapshot<T>(operation: (db: Database) => T | Promise<T>): Promise<T> {
+  const { withReadOnlyPunchConnection } = await import('./readOnlyPunchConnector.js');
+  return withReadOnlyPunchConnection(operation);
 }
 
 export async function resetSqliteDb(): Promise<Database> {

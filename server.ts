@@ -7,7 +7,7 @@ import { exec } from 'child_process';
 import dotenv from 'dotenv';
 import { localRouter } from './src/server/localApi.js';
 import { getSqliteDb, getSqliteDbPath } from './src/server/sqliteDb.js';
-import { getPunchLogsDb } from './src/server/punchLogsDb.js';
+import { ReadOnlyPunchConnectorError, withReadOnlyPunchConnection } from './src/server/readOnlyPunchConnector.js';
 import {
   zkPollingState,
   getZkPollingSummaryFromSqlite,
@@ -28,7 +28,10 @@ import {
   detectExternalPunchChangesReadOnly,
   setZkCollectorMode,
   normalizeDefaultFleetNamesAndDirectionsInSqlite,
-  getAttendanceLogsForExportFromSqlite
+  getAttendanceLogsForExportFromSqlite,
+  getBridgeSyncStateFromSqlite,
+  saveBridgeSyncStateToSqlite,
+  ingestBridgePunchesToSqlite
 } from './src/server/zkPoller.js';
 import { registerSseClient, broadcastSseEvent } from './src/server/realtimeHub.js';
 import { discoverZkDevicesOnSubnet } from './src/server/zkProtocol.js';
@@ -420,6 +423,16 @@ async function startServer() {
       });
       return res.json({ success: true, ...modeRes, summary });
     } catch (e: any) {
+      if (e instanceof ReadOnlyPunchConnectorError || e?.readOnlyProtected) {
+        return res.status(403).json({
+          success: false,
+          readOnlyMode: true,
+          readOnlyProtected: true,
+          code: e?.code || 'PUNCH_LOGS_READ_ONLY',
+          punchMode: 'READ_ONLY',
+          error: e.message || 'Punch logs are protected by Read-Only Connector.'
+        });
+      }
       return res.status(500).json({ success: false, error: e.message || 'Failed to switch ZKT collector mode' });
     }
   });
@@ -611,6 +624,69 @@ async function startServer() {
     }
   });
 
+  // Live Python Sync Bridge state & incremental deduplicated ingestion
+  app.get('/api/zk/bridge/state', requireAuth, async (_req, res) => {
+    try {
+      const state = await getBridgeSyncStateFromSqlite();
+      return res.json({ success: true, ...state });
+    } catch (e: any) {
+      return res.status(500).json({ success: false, error: e?.message || 'Failed to read Live Bridge state' });
+    }
+  });
+
+  app.post('/api/zk/bridge/state', requireAuth, requireDeviceAccess, async (req, res) => {
+    try {
+      const { lastSyncedId, bridgeUrl, pollIntervalSec, autoEnabled } = req.body || {};
+      const state = await saveBridgeSyncStateToSqlite({
+        lastSyncedId: typeof lastSyncedId === 'number' ? lastSyncedId : undefined,
+        bridgeUrl: typeof bridgeUrl === 'string' ? bridgeUrl : undefined,
+        pollIntervalSec: typeof pollIntervalSec === 'number' ? pollIntervalSec : undefined,
+        autoEnabled: typeof autoEnabled === 'boolean' ? autoEnabled : undefined
+      });
+      return res.json({ success: true, ...state });
+    } catch (e: any) {
+      return res.status(400).json({ success: false, error: e?.message || 'Failed to update Live Bridge state' });
+    }
+  });
+
+  app.post('/api/zk/bridge/ingest', requireAuth, requireDeviceAccess, async (req, res) => {
+    try {
+      const { records, lastSyncedId, bridgeUrl } = req.body || {};
+      if (!Array.isArray(records)) {
+        return res.status(400).json({ success: false, error: 'records array is required' });
+      }
+      const authUser = (req as any).authUser;
+      const result = await ingestBridgePunchesToSqlite({
+        records,
+        lastSyncedId: typeof lastSyncedId === 'number' ? lastSyncedId : undefined,
+        bridgeUrl: typeof bridgeUrl === 'string' ? bridgeUrl : undefined,
+        actorEmail: authUser?.email || 'Live Python Bridge'
+      });
+      return res.json(result);
+    } catch (e: any) {
+      return res.status(400).json({ success: false, error: e?.message || 'Live Bridge ingest failed' });
+    }
+  });
+
+  app.get('/api/zk/bridge-script', requireAuth, async (req, res) => {
+    try {
+      const rootDir = path.resolve(process.cwd());
+      const scriptPath = path.resolve(rootDir, 'zk_bridge.py');
+      if (path.dirname(scriptPath) !== rootDir || !fs.existsSync(scriptPath)) {
+        return res.status(404).json({ success: false, error: 'zk_bridge.py not found on server' });
+      }
+      const content = fs.readFileSync(scriptPath, 'utf-8');
+      if (String(req.query.download || '') === '1') {
+        res.setHeader('Content-Type', 'text/x-python; charset=utf-8');
+        res.setHeader('Content-Disposition', 'attachment; filename="zk_bridge.py"');
+        return res.send(content);
+      }
+      return res.json({ success: true, fileName: 'zk_bridge.py', content });
+    } catch (e: any) {
+      return res.status(500).json({ success: false, error: e?.message || 'Failed to read zk_bridge.py' });
+    }
+  });
+
   app.post('/api/zk/reconcile-system', requireAuth, async (_req, res) => {
     try {
       const recon = await reconcileSystemDataInSqlite();
@@ -714,7 +790,13 @@ async function startServer() {
         message: `Scanned ${result.filesScanned} file(s) in Watch Folder: ${result.newRecords} new punches stored in Database.db (${result.duplicates} duplicates skipped).`
       });
     } catch (e: any) {
-      return res.status(500).json({ success: false, error: e.message || 'Watch folder scan failed' });
+      const status = e instanceof ReadOnlyPunchConnectorError ? e.statusCode : (e?.statusCode || 500);
+      return res.status(status).json({
+        success: false,
+        readOnlyProtected: Boolean(e?.readOnlyProtected),
+        code: e?.code,
+        error: e.message || 'Watch folder scan failed'
+      });
     }
   });
 
@@ -744,7 +826,13 @@ async function startServer() {
         message: `Synchronization completed successfully. ${ingested.newRecords} new records inserted and ${ingested.duplicates} duplicate records skipped.`
       });
     } catch (e: any) {
-      return res.status(500).json({ success: false, error: e.message || 'Raw upload failed' });
+      const status = e instanceof ReadOnlyPunchConnectorError ? e.statusCode : (e?.statusCode || 500);
+      return res.status(status).json({
+        success: false,
+        readOnlyProtected: Boolean(e?.readOnlyProtected),
+        code: e?.code,
+        error: e.message || 'Raw upload failed'
+      });
     }
   });
 
@@ -786,6 +874,9 @@ async function startServer() {
       }
       return res.send('OK');
     } catch (e: any) {
+      if (e instanceof ReadOnlyPunchConnectorError || e?.readOnlyProtected) {
+        return res.status(403).send('ERR: READ_ONLY_PUNCH_CONNECTOR');
+      }
       console.error('[ADMS Push Error]:', e);
       return res.status(500).send('ERR');
     }
@@ -860,7 +951,13 @@ async function startServer() {
         message: `Synchronization completed successfully. ${result.newRecords} new records inserted and ${result.duplicates} duplicate records skipped.`
       });
     } catch (error: any) {
-      return res.status(500).json({ success: false, error: error.message || 'ZKT agent sync failed' });
+      const status = error instanceof ReadOnlyPunchConnectorError ? error.statusCode : (error?.statusCode || 500);
+      return res.status(status).json({
+        success: false,
+        readOnlyProtected: Boolean(error?.readOnlyProtected),
+        code: error?.code,
+        error: error.message || 'ZKT agent sync failed'
+      });
     }
   });
 
@@ -896,8 +993,9 @@ async function startServer() {
       const incoming = Array.isArray(req.body?.punches) ? req.body.punches : [];
       const policy = req.body?.policy;
       const db = await getSqliteDb();
-      const punchDb = await getPunchLogsDb();
-      const validation = validateIncomingPunchesAgainstDb(db, incoming, { policy }, punchDb);
+      const validation = await withReadOnlyPunchConnection((punchDb) =>
+        validateIncomingPunchesAgainstDb(db, incoming, { policy }, punchDb)
+      );
       return res.json({
         success: true,
         checkedCount: incoming.length,

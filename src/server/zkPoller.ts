@@ -11,6 +11,14 @@ import {
 import { fetchZkHardwareData, testZkHardwareConnection, ZkDeviceUser, ZkRawPunch } from './zkProtocol.js';
 import { validateIncomingPunchesAgainstDb } from './holidayValidationService.js';
 import { broadcastSseEvent } from './realtimeHub.js';
+import {
+  assertPunchLogWriteAllowed,
+  getReadOnlyPunchConnectorStats,
+  isPunchLogsWriteProtected,
+  readOnlyPunchConnector,
+  withReadOnlyPunchConnection
+} from './readOnlyPunchConnector.js';
+import type { LiveBridgePunchRecord } from '../types.js';
 
 export interface ZkPollingStatus {
   enabled: boolean;
@@ -31,7 +39,7 @@ export interface ZkPollingStatus {
 
 export const zkPollingState: ZkPollingStatus = {
   enabled: true,
-  readOnlyMode: process.env.ZK_READ_ONLY_OBSERVER === 'true',
+  readOnlyMode: isPunchLogsWriteProtected(),
   intervalSeconds: 900,
   intervalMinutes: 15,
   isPollingNow: false,
@@ -63,7 +71,10 @@ function runWithDeviceMutex<T>(deviceKey: string, fn: () => Promise<T>): Promise
 }
 
 export function setZkCollectorMode(allowDirectWrite: boolean) {
-  zkPollingState.readOnlyMode = !allowDirectWrite;
+  if (allowDirectWrite && isPunchLogsWriteProtected()) {
+    assertPunchLogWriteAllowed('SWITCH_WRITER_MODE', 'punch_logs', 'Super Admin');
+  }
+  zkPollingState.readOnlyMode = !allowDirectWrite || isPunchLogsWriteProtected();
   return {
     readOnlyMode: zkPollingState.readOnlyMode,
     mode: zkPollingState.readOnlyMode ? 'READ_ONLY' : 'READ_WRITE'
@@ -92,18 +103,11 @@ export async function detectExternalPunchChangesReadOnly(): Promise<{
     recordSystemError('zkPoller', err);
   }
 
-  const snapshotResult = await withReadOnlyPunchLogsSnapshot((punchDb) => {
-    let punchCount = 0;
-    let latestPunchDatetime: string | null = null;
-    try {
-      const pRes = punchDb.exec('SELECT COUNT(*), MAX(punch_datetime) FROM punch_logs');
-      if (pRes.length > 0 && pRes[0].values.length > 0) {
-        punchCount = Number(pRes[0].values[0][0] || 0);
-        latestPunchDatetime = pRes[0].values[0][1] ? String(pRes[0].values[0][1]) : null;
-      }
-    } catch {}
-    return { punchCount, latestPunchDatetime };
-  });
+  const digest = await readOnlyPunchConnector.getPunchDigestSnapshot();
+  const snapshotResult = {
+    punchCount: digest.punchCount,
+    latestPunchDatetime: digest.latestPunchDatetime
+  };
 
   const prevCount = zkPollingState.lastObservedPunchCount;
   const prevMaxDt = zkPollingState.lastObservedMaxPunchDatetime;
@@ -764,8 +768,61 @@ export async function reconcileSystemDataInSqlite(): Promise<{
   activeEmployees: number;
   totalSystemLogs: number;
 }> {
-  return withSqliteWriteLock(() =>
-    withPunchLogsWriteLock(async () => {
+  return withSqliteWriteLock(async () => {
+    if (isPunchLogsWriteProtected()) {
+      const db = await getSqliteDb();
+      const roCounts = await withReadOnlyPunchConnection((punchDb) => {
+        const ctx = loadSystemContext(db, punchDb);
+        return { ctx };
+      });
+      const ctx = roCounts.ctx;
+      const now = new Date().toISOString();
+      let mappingsCreated = 0;
+
+      try { db.run('ROLLBACK'); } catch {}
+      db.run('BEGIN TRANSACTION');
+      const mapStmt = db.prepare(`
+        INSERT INTO zk_user_mappings (id, device_user_id, employee_id, data)
+        VALUES (?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+          device_user_id=excluded.device_user_id,
+          employee_id=excluded.employee_id,
+          data=excluded.data
+      `);
+
+      for (const empId of ctx.activeEmpIds) {
+        if (ctx.existingMappedEmpIds.has(empId)) continue;
+        const mapId = `map_${empId}`;
+        const mappingObj = {
+          id: mapId,
+          deviceUserId: empId,
+          employeeId: empId,
+          employeeName: ctx.empNames.get(empId) || empId,
+          department: ctx.empDepartments.get(empId) || 'General',
+          mappedAt: ctx.empJoiningDates.get(empId) || now
+        };
+        mapStmt.run([mapId, empId, empId, JSON.stringify(mappingObj)]);
+        ctx.existingMappingsByDevUser.set(empId, empId);
+        ctx.existingMappedEmpIds.add(empId);
+        mappingsCreated++;
+      }
+      mapStmt.free();
+      db.run('COMMIT');
+      if (mappingsCreated > 0) {
+        saveSqliteDb();
+      }
+      const digest = await readOnlyPunchConnector.getPunchDigestSnapshot();
+      return {
+        success: true,
+        mappingsCreated,
+        unmappedResolved: 0,
+        punchesAdded: 0,
+        activeEmployees: ctx.activeEmpIds.size,
+        totalSystemLogs: digest.punchCount
+      };
+    }
+
+    return withPunchLogsWriteLock(async () => {
       const db = await getSqliteDb();
       const punchDb = await getPunchLogsDb();
       const ctx = loadSystemContext(db, punchDb);
@@ -808,7 +865,7 @@ export async function reconcileSystemDataInSqlite(): Promise<{
       }
       mapStmt.free();
 
-      // 2. Promote unmapped rows inside PunchLogs.db punch_logs if employee now maps cleanly
+      // 2. Promote unmapped rows inside Database.db punch_logs if employee now maps cleanly
       try {
         const unmPunchRes = punchDb.exec("SELECT id, employee_no, punch_datetime, raw_data FROM punch_logs WHERE mapping_status = 'unmapped' OR employee_id = ''");
         if (unmPunchRes.length > 0) {
@@ -845,7 +902,7 @@ export async function reconcileSystemDataInSqlite(): Promise<{
         console.warn('[ZKPoller] punch_logs unmapped promotion note:', e);
       }
 
-      // 3. Auto-resolve pending zk_unmapped_punches against Active Employees & mappings in PunchLogs.db
+      // 3. Auto-resolve pending zk_unmapped_punches against Active Employees & mappings in Database.db
       const punchStmt = punchDb.prepare(`
         INSERT OR IGNORE INTO punch_logs (
           id, device_id, device_name, device_ip, employee_no, employee_id,
@@ -958,8 +1015,8 @@ export async function reconcileSystemDataInSqlite(): Promise<{
         activeEmployees: ctx.activeEmpIds.size,
         totalSystemLogs: stats.totalSystemLogs
       };
-    })
-  );
+    });
+  });
 }
 
 export interface IngestZkBatchParams {
@@ -1005,6 +1062,13 @@ export async function ingestZkPunchesToSqlite(params: IngestZkBatchParams): Prom
   punchDbPath: string;
   message: string;
 }> {
+  if (isPunchLogsWriteProtected()) {
+    assertPunchLogWriteAllowed(
+      params.mode || 'INGEST_ZK_PUNCHES',
+      'punch_logs',
+      params.deviceName || params.deviceId || 'ZKT Collector Route'
+    );
+  }
   return withSqliteWriteLock(() =>
     withPunchLogsWriteLock(async () => {
       const db = await getSqliteDb();
@@ -1580,6 +1644,9 @@ export async function recordAdmsDeviceHeartbeat(sn: string, remoteIp?: string) {
 }
 
 export async function scanWatchFolderAndIngestToSqlite(deviceId?: string) {
+  if (isPunchLogsWriteProtected()) {
+    assertPunchLogWriteAllowed('SCAN_WATCH_FOLDER', 'punch_logs', deviceId || 'WatchFolder');
+  }
   const startTime = Date.now();
   const watchDir = getWatchFolderPath();
   const files = scanLocalDiskAttlogFiles();
@@ -1629,6 +1696,31 @@ export async function pollSingleZkDeviceToSqlite(
   mode = 'Manual Poll',
   options?: { fullRead?: boolean }
 ) {
+  if (isPunchLogsWriteProtected()) {
+    const obs = await detectExternalPunchChangesReadOnly();
+    return {
+      success: true,
+      readOnlyMode: true,
+      readOnlyProtected: true,
+      skippedDirectWrite: true,
+      deviceId: deviceIdOrIp,
+      deviceName: deviceIdOrIp,
+      deviceIP: '',
+      connectionStatus: 'Connected' as const,
+      syncStatus: 'Successful' as const,
+      recordsRead: 0,
+      newRecords: obs.delta,
+      duplicates: 0,
+      failedRecords: 0,
+      totalInDatabase: obs.punchCount,
+      punchCount: obs.punchCount,
+      latestPunchDatetime: obs.latestPunchDatetime,
+      punchDbPath: getPunchLogsDbPath(),
+      mode,
+      reachable: true,
+      message: `Read-Only Punch Connector active: safely observed ${obs.punchCount} records (application writes blocked).`
+    };
+  }
   const db = await getSqliteDb();
   let targetDev: any = null;
 
@@ -1974,13 +2066,14 @@ export async function probeAllZkDevicesHealth(timeoutMs = 1200) {
 export async function pollAllZkDevicesToSqlite(
   options: { dueOnly?: boolean; mode?: string; forceDirectPoll?: boolean; fullRead?: boolean } = {}
 ) {
-  if (zkPollingState.readOnlyMode && !options.forceDirectPoll) {
+  if (isPunchLogsWriteProtected() || (zkPollingState.readOnlyMode && !options.forceDirectPoll)) {
     const obs = await detectExternalPunchChangesReadOnly();
     return {
       success: true,
       readOnlyMode: true,
+      readOnlyProtected: true,
       skippedDirectWrite: true,
-      mode: options.mode || 'Read-Only External Collector Observation',
+      mode: options.mode || 'Read-Only Punch Connector Observation',
       polledAt: zkPollingState.lastPollAt,
       punchCount: obs.punchCount,
       latestPunchDatetime: obs.latestPunchDatetime,
@@ -2228,7 +2321,8 @@ export async function getZkPollingSummaryFromSqlite() {
         latestPunchDatetime,
         lastSuccessfulSyncLog,
         latestSyncLog,
-        averageLatencyMs
+        averageLatencyMs,
+        readOnlyConnector: getReadOnlyPunchConnectorStats()
       };
     })
   );
@@ -2310,10 +2404,10 @@ export const VERIFIED_ZK_FLEET = [
 ] as const;
 
 export async function replaceWithVerifiedZkFleetInSqlite() {
-  return withSqliteWriteLock(() =>
-    withPunchLogsWriteLock(async () => {
+  return withSqliteWriteLock(async () => {
+    const protectedReadOnly = isPunchLogsWriteProtected();
+    const runFleetUpdate = async (punchDb: any | null) => {
       const db = await getSqliteDb();
-      const punchDb = await getPunchLogsDb();
       const now = new Date().toISOString();
 
       const existingMap = new Map<string, any>();
@@ -2334,79 +2428,81 @@ export async function replaceWithVerifiedZkFleetInSqlite() {
       const verifiedIds = new Set<string>(VERIFIED_ZK_FLEET.map(v => v.id));
 
       try { db.run('ROLLBACK'); } catch {}
-      if (punchDb !== db) { try { punchDb.run('ROLLBACK'); } catch {} }
+      if (punchDb && punchDb !== db) { try { punchDb.run('ROLLBACK'); } catch {} }
       db.run('BEGIN TRANSACTION');
-      if (punchDb !== db) punchDb.run('BEGIN TRANSACTION');
+      if (punchDb && punchDb !== db) punchDb.run('BEGIN TRANSACTION');
 
-      // 1. Migrate legacy ID dev_office_192_168_13_7 -> dev_office_192_168_13_103 inside PunchLogs.db
-      try {
-        const pRes = punchDb.exec("SELECT id, raw_data FROM punch_logs WHERE device_id = 'dev_office_192_168_13_7'");
-        if (pRes.length > 0) {
-          const upPunch = punchDb.prepare(
-            "UPDATE punch_logs SET device_id = ?, device_name = ?, device_ip = ?, raw_data = ? WHERE id = ?"
-          );
-          for (const r of pRes[0].values) {
-            const pId = String(r[0]);
-            let pObj: any = {};
-            try { pObj = JSON.parse(String(r[1] || '{}')); } catch {}
-            pObj.deviceId = 'dev_office_192_168_13_103';
-            pObj.deviceName = 'ISTS Office';
-            pObj.deviceIP = '192.168.13.103';
-            upPunch.run(['dev_office_192_168_13_103', 'ISTS Office', '192.168.13.103', JSON.stringify(pObj), pId]);
+      // 1. Migrate legacy ID dev_office_192_168_13_7 -> dev_office_192_168_13_103 (only when punch writes are explicitly allowed)
+      if (!protectedReadOnly && punchDb) {
+        try {
+          const pRes = punchDb.exec("SELECT id, raw_data FROM punch_logs WHERE device_id = 'dev_office_192_168_13_7'");
+          if (pRes.length > 0) {
+            const upPunch = punchDb.prepare(
+              "UPDATE punch_logs SET device_id = ?, device_name = ?, device_ip = ?, raw_data = ? WHERE id = ?"
+            );
+            for (const r of pRes[0].values) {
+              const pId = String(r[0]);
+              let pObj: any = {};
+              try { pObj = JSON.parse(String(r[1] || '{}')); } catch {}
+              pObj.deviceId = 'dev_office_192_168_13_103';
+              pObj.deviceName = 'ISTS Office';
+              pObj.deviceIP = '192.168.13.103';
+              upPunch.run(['dev_office_192_168_13_103', 'ISTS Office', '192.168.13.103', JSON.stringify(pObj), pId]);
+            }
+            upPunch.free();
           }
-          upPunch.free();
-        }
-      } catch {}
+        } catch {}
 
-      try {
-        const lRes = punchDb.exec('SELECT id, data FROM zk_sync_logs');
-        if (lRes.length > 0) {
-          const upLog = punchDb.prepare('UPDATE zk_sync_logs SET data = ? WHERE id = ?');
-          for (const r of lRes[0].values) {
-            const lId = String(r[0]);
-            let lObj: any = {};
-            try { lObj = JSON.parse(String(r[1] || '{}')); } catch {}
-            let dirty = false;
-            if (lObj.deviceId === 'dev_office_192_168_13_7') {
-              lObj.deviceId = 'dev_office_192_168_13_103';
-              lObj.deviceName = 'ISTS Office';
-              dirty = true;
-            } else if (lObj.deviceName === 'Office Device') {
-              lObj.deviceName = 'ISTS Office';
-              dirty = true;
-            } else if (lObj.deviceName === 'Main Device') {
-              lObj.deviceName = 'Time Office 2';
-              dirty = true;
-            } else if (lObj.deviceName === 'Factory Device') {
-              lObj.deviceName = 'Time Office 1';
-              dirty = true;
+        try {
+          const lRes = punchDb.exec('SELECT id, data FROM zk_sync_logs');
+          if (lRes.length > 0) {
+            const upLog = punchDb.prepare('UPDATE zk_sync_logs SET data = ? WHERE id = ?');
+            for (const r of lRes[0].values) {
+              const lId = String(r[0]);
+              let lObj: any = {};
+              try { lObj = JSON.parse(String(r[1] || '{}')); } catch {}
+              let dirty = false;
+              if (lObj.deviceId === 'dev_office_192_168_13_7') {
+                lObj.deviceId = 'dev_office_192_168_13_103';
+                lObj.deviceName = 'ISTS Office';
+                dirty = true;
+              } else if (lObj.deviceName === 'Office Device') {
+                lObj.deviceName = 'ISTS Office';
+                dirty = true;
+              } else if (lObj.deviceName === 'Main Device') {
+                lObj.deviceName = 'Time Office 2';
+                dirty = true;
+              } else if (lObj.deviceName === 'Factory Device') {
+                lObj.deviceName = 'Time Office 1';
+                dirty = true;
+              }
+              if (dirty) {
+                upLog.run([JSON.stringify(lObj), lId]);
+              }
             }
-            if (dirty) {
-              upLog.run([JSON.stringify(lObj), lId]);
-            }
+            upLog.free();
           }
-          upLog.free();
-        }
-      } catch {}
+        } catch {}
 
-      try {
-        const uRes = punchDb.exec('SELECT id, data FROM zk_unmapped_punches');
-        if (uRes.length > 0) {
-          const upUnmapped = punchDb.prepare('UPDATE zk_unmapped_punches SET device_id = ?, data = ? WHERE id = ?');
-          for (const r of uRes[0].values) {
-            const uId = String(r[0]);
-            let uObj: any = {};
-            try { uObj = JSON.parse(String(r[1] || '{}')); } catch {}
-            if (uObj.deviceId === 'dev_office_192_168_13_7') {
-              uObj.deviceId = 'dev_office_192_168_13_103';
-              uObj.deviceName = 'ISTS Office';
-              uObj.deviceIP = '192.168.13.103';
-              upUnmapped.run(['dev_office_192_168_13_103', JSON.stringify(uObj), uId]);
+        try {
+          const uRes = punchDb.exec('SELECT id, data FROM zk_unmapped_punches');
+          if (uRes.length > 0) {
+            const upUnmapped = punchDb.prepare('UPDATE zk_unmapped_punches SET device_id = ?, data = ? WHERE id = ?');
+            for (const r of uRes[0].values) {
+              const uId = String(r[0]);
+              let uObj: any = {};
+              try { uObj = JSON.parse(String(r[1] || '{}')); } catch {}
+              if (uObj.deviceId === 'dev_office_192_168_13_7') {
+                uObj.deviceId = 'dev_office_192_168_13_103';
+                uObj.deviceName = 'ISTS Office';
+                uObj.deviceIP = '192.168.13.103';
+                upUnmapped.run(['dev_office_192_168_13_103', JSON.stringify(uObj), uId]);
+              }
             }
+            upUnmapped.free();
           }
-          upUnmapped.free();
-        }
-      } catch {}
+        } catch {}
+      }
 
       // 2. Remove all previous / unverified device rows
       const delStmt = db.prepare('DELETE FROM zk_devices WHERE id = ?');
@@ -2450,11 +2546,14 @@ export async function replaceWithVerifiedZkFleetInSqlite() {
       }
       upsertDev.free();
 
-      const stats = updateDeviceStatsFromSqlite(db, punchDb);
-      if (punchDb !== db) punchDb.run('COMMIT');
+      const stats = protectedReadOnly
+        ? await withReadOnlyPunchConnection((roPunchDb) => updateDeviceStatsFromSqlite(db, roPunchDb))
+        : updateDeviceStatsFromSqlite(db, punchDb);
+
+      if (punchDb && punchDb !== db) punchDb.run('COMMIT');
       db.run('COMMIT');
       saveSqliteDb();
-      if (punchDb !== db) savePunchLogsDb();
+      if (!protectedReadOnly && punchDb && punchDb !== db) savePunchLogsDb();
 
       const outRes = db.exec('SELECT data FROM zk_devices');
       const devices = outRes.length > 0
@@ -2465,6 +2564,7 @@ export async function replaceWithVerifiedZkFleetInSqlite() {
 
       return {
         success: true,
+        readOnlyProtected: protectedReadOnly,
         removedCount,
         deviceCount: devices.length,
         devices,
@@ -2474,8 +2574,16 @@ export async function replaceWithVerifiedZkFleetInSqlite() {
         dbPath: getSqliteDbPath(),
         punchDbPath: getPunchLogsDbPath()
       };
-    })
-  );
+    };
+
+    if (protectedReadOnly) {
+      return runFleetUpdate(null);
+    }
+    return withPunchLogsWriteLock(async () => {
+      const punchDb = await getPunchLogsDb();
+      return runFleetUpdate(punchDb);
+    });
+  });
 }
 
 export async function readStoredPunchesFromSqlite(options: { deviceId?: string; limit?: number } = {}) {
@@ -2591,140 +2699,137 @@ export async function readStoredPunchesFromSqlite(options: { deviceId?: string; 
 }
 
 export async function normalizeDefaultFleetNamesAndDirectionsInSqlite(): Promise<number> {
-  return withSqliteWriteLock(() =>
-    withPunchLogsWriteLock(async () => {
-      const db = await getSqliteDb();
-      const punchDb = await getPunchLogsDb();
-      let updated = 0;
-      let punchUpdated = 0;
-      const now = new Date().toISOString();
-      try {
-        const devRes = db.exec('SELECT id, data FROM zk_devices');
-        if (devRes.length === 0) return 0;
+  return withSqliteWriteLock(async () => {
+    const db = await getSqliteDb();
+    const punchDb = isPunchLogsWriteProtected() ? null : await getPunchLogsDb();
+    let updated = 0;
+    let punchUpdated = 0;
+    const now = new Date().toISOString();
+    try {
+      const devRes = db.exec('SELECT id, data FROM zk_devices');
+      if (devRes.length === 0) return 0;
 
-        try { db.run('ROLLBACK'); } catch {}
-        if (punchDb !== db) { try { punchDb.run('ROLLBACK'); } catch {} }
-        db.run('BEGIN TRANSACTION');
-        if (punchDb !== db) punchDb.run('BEGIN TRANSACTION');
+      try { db.run('ROLLBACK'); } catch {}
+      if (punchDb && punchDb !== db) { try { punchDb.run('ROLLBACK'); } catch {} }
+      db.run('BEGIN TRANSACTION');
+      if (punchDb && punchDb !== db) punchDb.run('BEGIN TRANSACTION');
 
-        const upStmt = db.prepare('UPDATE zk_devices SET data = ?, updated_at = ? WHERE id = ?');
-        const insertNewStmt = db.prepare(`
-          INSERT INTO zk_devices (id, data, updated_at)
-          VALUES (?, ?, ?)
-          ON CONFLICT(id) DO UPDATE SET data=excluded.data, updated_at=excluded.updated_at
-        `);
-        const delOldStmt = db.prepare('DELETE FROM zk_devices WHERE id = ?');
+      const upStmt = db.prepare('UPDATE zk_devices SET data = ?, updated_at = ? WHERE id = ?');
+      const insertNewStmt = db.prepare(`
+        INSERT INTO zk_devices (id, data, updated_at)
+        VALUES (?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET data=excluded.data, updated_at=excluded.updated_at
+      `);
+      const delOldStmt = db.prepare('DELETE FROM zk_devices WHERE id = ?');
 
-        for (const r of devRes[0].values) {
-          const id = String(r[0]);
-          let d: any = {};
-          try { d = JSON.parse(String(r[1] || '{}')); } catch { continue; }
-          let dirty = false;
+      for (const r of devRes[0].values) {
+        const id = String(r[0]);
+        let d: any = {};
+        try { d = JSON.parse(String(r[1] || '{}')); } catch { continue; }
+        let dirty = false;
 
-          // Migrate old 192.168.117.200 device -> Time Office 2 (192.168.117.204)
-          if (id === 'dev_main_192_168_117_200' || d.ip === '192.168.117.200') {
-            const migrated = {
-              ...d,
-              id: 'dev_main_192_168_117_204',
-              name: 'Time Office 2',
-              ip: '192.168.117.204',
-              deviceNumber: d.deviceNumber || 1,
-              commType: d.commType || 'Ethernet',
-              direction: d.direction || 'AUTO'
-            };
-            insertNewStmt.run(['dev_main_192_168_117_204', JSON.stringify(migrated), now]);
-            if (id !== 'dev_main_192_168_117_204') {
-              delOldStmt.run([id]);
-            }
-            updated++;
-            continue;
+        // Migrate old 192.168.117.200 device -> Time Office 2 (192.168.117.204)
+        if (id === 'dev_main_192_168_117_200' || d.ip === '192.168.117.200') {
+          const migrated = {
+            ...d,
+            id: 'dev_main_192_168_117_204',
+            name: 'Time Office 2',
+            ip: '192.168.117.204',
+            deviceNumber: d.deviceNumber || 1,
+            commType: d.commType || 'Ethernet',
+            direction: d.direction || 'AUTO'
+          };
+          insertNewStmt.run(['dev_main_192_168_117_204', JSON.stringify(migrated), now]);
+          if (id !== 'dev_main_192_168_117_204') {
+            delOldStmt.run([id]);
           }
-
-          if (id === 'dev_main_192_168_117_204' && (d.name !== 'Time Office 2' || d.ip !== '192.168.117.204')) {
-            d.name = 'Time Office 2';
-            d.ip = '192.168.117.204';
-            dirty = true;
-          }
-
-          // Align 192.168.117.201 -> Time Office 1 (per live ZKT device directory)
-          if (id === 'dev_factory_192_168_117_201' && d.name !== 'Time Office 1') {
-            d.name = 'Time Office 1';
-            dirty = true;
-          }
-
-          if (id === 'dev_office_192_168_13_103' && d.name !== 'ISTS Office') {
-            d.name = 'ISTS Office';
-            dirty = true;
-          }
-
-          if (!d.direction) {
-            d.direction = 'AUTO';
-            dirty = true;
-          }
-          if (dirty) {
-            upStmt.run([JSON.stringify(d), now, id]);
-            updated++;
-          }
+          updated++;
+          continue;
         }
 
-        upStmt.free();
-        insertNewStmt.free();
-        delOldStmt.free();
-
-        // Migrate any historical PunchLogs.db references from dev_main_192_168_117_200 / .200 -> .204 safely
-        if (updated > 0) {
-          try {
-            const pRes = punchDb.exec("SELECT id, raw_data FROM punch_logs WHERE device_id = 'dev_main_192_168_117_200' OR device_ip = '192.168.117.200'");
-            if (pRes.length > 0 && pRes[0].values.length > 0) {
-              const upPunch = punchDb.prepare(
-                "UPDATE OR IGNORE punch_logs SET device_id = ?, device_name = ?, device_ip = ?, raw_data = ? WHERE id = ?"
-              );
-              for (const row of pRes[0].values) {
-                const pId = String(row[0]);
-                let pObj: any = {};
-                try { pObj = JSON.parse(String(row[1] || '{}')); } catch {}
-                pObj.deviceId = 'dev_main_192_168_117_204';
-                pObj.deviceName = 'Time Office 2';
-                pObj.deviceIP = '192.168.117.204';
-                upPunch.run(['dev_main_192_168_117_204', 'Time Office 2', '192.168.117.204', JSON.stringify(pObj), pId]);
-                punchUpdated += punchDb.getRowsModified();
-              }
-              upPunch.free();
-            }
-
-            const lRes = punchDb.exec("SELECT id, data FROM zk_sync_logs WHERE device_id = 'dev_main_192_168_117_200' OR device_ip = '192.168.117.200'");
-            if (lRes.length > 0 && lRes[0].values.length > 0) {
-              const upLog = punchDb.prepare(
-                'UPDATE zk_sync_logs SET device_id = ?, device_name = ?, device_ip = ?, data = ? WHERE id = ?'
-              );
-              for (const row of lRes[0].values) {
-                const lId = String(row[0]);
-                let lObj: any = {};
-                try { lObj = JSON.parse(String(row[1] || '{}')); } catch {}
-                lObj.deviceId = 'dev_main_192_168_117_204';
-                lObj.deviceName = 'Time Office 2';
-                lObj.deviceIP = '192.168.117.204';
-                upLog.run(['dev_main_192_168_117_204', 'Time Office 2', '192.168.117.204', JSON.stringify(lObj), lId]);
-                punchUpdated += punchDb.getRowsModified();
-              }
-              upLog.free();
-            }
-          } catch {}
+        if (id === 'dev_main_192_168_117_204' && (d.name !== 'Time Office 2' || d.ip !== '192.168.117.204')) {
+          d.name = 'Time Office 2';
+          d.ip = '192.168.117.204';
+          dirty = true;
         }
 
-        if (punchDb !== db) punchDb.run('COMMIT');
-        db.run('COMMIT');
-        if (updated > 0 || punchUpdated > 0) {
-          saveSqliteDb();
-          if (punchDb !== db && punchUpdated > 0) savePunchLogsDb();
+        // Align 192.168.117.201 -> Time Office 1 (per live ZKT device directory)
+        if (id === 'dev_factory_192_168_117_201' && d.name !== 'Time Office 1') {
+          d.name = 'Time Office 1';
+          dirty = true;
         }
-      } catch {
-        if (punchDb !== db) { try { punchDb.run('ROLLBACK'); } catch {} }
-        try { db.run('ROLLBACK'); } catch {}
+
+        if (id === 'dev_office_192_168_13_103' && d.name !== 'ISTS Office') {
+          d.name = 'ISTS Office';
+          dirty = true;
+        }
+
+        if (!d.direction) {
+          d.direction = 'AUTO';
+          dirty = true;
+        }
+        if (dirty) {
+          upStmt.run([JSON.stringify(d), now, id]);
+          updated++;
+        }
       }
-      return updated;
-    })
-  );
+
+      upStmt.free();
+      insertNewStmt.free();
+      delOldStmt.free();
+
+      if (punchDb && updated > 0) {
+        try {
+          const pRes = punchDb.exec("SELECT id, raw_data FROM punch_logs WHERE device_id = 'dev_main_192_168_117_200' OR device_ip = '192.168.117.200'");
+          if (pRes.length > 0 && pRes[0].values.length > 0) {
+            const upPunch = punchDb.prepare(
+              "UPDATE OR IGNORE punch_logs SET device_id = ?, device_name = ?, device_ip = ?, raw_data = ? WHERE id = ?"
+            );
+            for (const row of pRes[0].values) {
+              const pId = String(row[0]);
+              let pObj: any = {};
+              try { pObj = JSON.parse(String(row[1] || '{}')); } catch {}
+              pObj.deviceId = 'dev_main_192_168_117_204';
+              pObj.deviceName = 'Time Office 2';
+              pObj.deviceIP = '192.168.117.204';
+              upPunch.run(['dev_main_192_168_117_204', 'Time Office 2', '192.168.117.204', JSON.stringify(pObj), pId]);
+              punchUpdated += punchDb.getRowsModified();
+            }
+            upPunch.free();
+          }
+
+          const lRes = punchDb.exec("SELECT id, data FROM zk_sync_logs WHERE device_id = 'dev_main_192_168_117_200' OR device_ip = '192.168.117.200'");
+          if (lRes.length > 0 && lRes[0].values.length > 0) {
+            const upLog = punchDb.prepare(
+              'UPDATE zk_sync_logs SET device_id = ?, device_name = ?, device_ip = ?, data = ? WHERE id = ?'
+            );
+            for (const row of lRes[0].values) {
+              const lId = String(row[0]);
+              let lObj: any = {};
+              try { lObj = JSON.parse(String(row[1] || '{}')); } catch {}
+              lObj.deviceId = 'dev_main_192_168_117_204';
+              lObj.deviceName = 'Time Office 2';
+              lObj.deviceIP = '192.168.117.204';
+              upLog.run(['dev_main_192_168_117_204', 'Time Office 2', '192.168.117.204', JSON.stringify(lObj), lId]);
+              punchUpdated += punchDb.getRowsModified();
+            }
+            upLog.free();
+          }
+        } catch {}
+      }
+
+      if (punchDb && punchDb !== db) punchDb.run('COMMIT');
+      db.run('COMMIT');
+      if (updated > 0 || punchUpdated > 0) {
+        saveSqliteDb();
+        if (punchDb && punchDb !== db && punchUpdated > 0) savePunchLogsDb();
+      }
+    } catch {
+      if (punchDb && punchDb !== db) { try { punchDb.run('ROLLBACK'); } catch {} }
+      try { db.run('ROLLBACK'); } catch {}
+    }
+    return updated;
+  });
 }
 
 export async function getAttendanceLogsForExportFromSqlite(options: {
@@ -2860,3 +2965,586 @@ export async function getAttendanceLogsForExportFromSqlite(options: {
     })
   );
 }
+
+const DEFAULT_BRIDGE_URL = 'http://localhost:8000';
+const ALLOWED_BRIDGE_INTERVALS = new Set([0, 5, 10, 30]);
+
+export function validateSafeBridgeUrl(rawUrl: unknown): string {
+  const candidate = String(rawUrl || '').trim() || DEFAULT_BRIDGE_URL;
+  let parsed: URL;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    throw new Error('Bridge API URL must be a valid http:// or https:// URL.');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw new Error('Bridge API URL must use http:// or https:// protocol.');
+  }
+  return candidate.replace(/\/+$/, '');
+}
+
+function ensureZkBridgeStateTable(db: any) {
+  db.run(`
+    CREATE TABLE IF NOT EXISTS zk_bridge_state (
+      id TEXT PRIMARY KEY,
+      last_synced_id INTEGER NOT NULL DEFAULT 0,
+      bridge_url TEXT NOT NULL DEFAULT 'http://localhost:8000',
+      poll_interval_sec INTEGER NOT NULL DEFAULT 10,
+      auto_enabled INTEGER NOT NULL DEFAULT 0,
+      updated_at TEXT
+    )
+  `);
+}
+
+export interface BridgeSyncStateSnapshot {
+  lastSyncedId: number;
+  bridgeUrl: string;
+  pollIntervalSec: number;
+  autoEnabled: boolean;
+  totalPunchLogs: number;
+  updatedAt: string | null;
+}
+
+export async function getBridgeSyncStateFromSqlite(): Promise<BridgeSyncStateSnapshot> {
+  return withReadOnlySqliteSnapshot(async (db) => {
+    let lastSyncedId = 0;
+    let bridgeUrl = DEFAULT_BRIDGE_URL;
+    let pollIntervalSec = 10;
+    let autoEnabled = false;
+    let updatedAt: string | null = null;
+
+    try {
+      const res = db.exec(
+        "SELECT last_synced_id, bridge_url, poll_interval_sec, auto_enabled, updated_at FROM zk_bridge_state WHERE id = 'default' LIMIT 1"
+      );
+      if (res.length > 0 && res[0].values.length > 0) {
+        const row = res[0].values[0];
+        const parsedId = Number(row[0] ?? 0);
+        lastSyncedId = Number.isFinite(parsedId) && parsedId >= 0 ? Math.floor(parsedId) : 0;
+        if (row[1]) {
+          try {
+            bridgeUrl = validateSafeBridgeUrl(row[1]);
+          } catch {
+            bridgeUrl = DEFAULT_BRIDGE_URL;
+          }
+        }
+        const interval = Number(row[2] ?? 10);
+        pollIntervalSec = ALLOWED_BRIDGE_INTERVALS.has(interval) ? interval : 10;
+        autoEnabled = Number(row[3] ?? 0) === 1;
+        updatedAt = row[4] ? String(row[4]) : null;
+      }
+    } catch {
+      // Table may not yet exist on untouched DB; return defaults cleanly
+    }
+
+    const digest = await readOnlyPunchConnector.getPunchDigestSnapshot();
+    return {
+      lastSyncedId,
+      bridgeUrl,
+      pollIntervalSec,
+      autoEnabled,
+      totalPunchLogs: digest.punchCount,
+      updatedAt
+    };
+  });
+}
+
+export async function saveBridgeSyncStateToSqlite(patch: {
+  lastSyncedId?: number;
+  bridgeUrl?: string;
+  pollIntervalSec?: number;
+  autoEnabled?: boolean;
+}): Promise<BridgeSyncStateSnapshot> {
+  return withSqliteWriteLock(async () => {
+    const db = await getSqliteDb();
+    ensureZkBridgeStateTable(db);
+
+    let currentLastId = 0;
+    let currentUrl = DEFAULT_BRIDGE_URL;
+    let currentInterval = 10;
+    let currentAuto = 0;
+
+    try {
+      const res = db.exec(
+        "SELECT last_synced_id, bridge_url, poll_interval_sec, auto_enabled FROM zk_bridge_state WHERE id = 'default' LIMIT 1"
+      );
+      if (res.length > 0 && res[0].values.length > 0) {
+        const row = res[0].values[0];
+        currentLastId = Math.max(0, Math.floor(Number(row[0] ?? 0) || 0));
+        if (row[1]) {
+          try {
+            currentUrl = validateSafeBridgeUrl(row[1]);
+          } catch {
+            currentUrl = DEFAULT_BRIDGE_URL;
+          }
+        }
+        const iv = Number(row[2] ?? 10);
+        currentInterval = ALLOWED_BRIDGE_INTERVALS.has(iv) ? iv : 10;
+        currentAuto = Number(row[3] ?? 0) === 1 ? 1 : 0;
+      }
+    } catch {}
+
+    const nextLastId =
+      typeof patch.lastSyncedId === 'number' && Number.isFinite(patch.lastSyncedId) && patch.lastSyncedId >= 0
+        ? Math.max(currentLastId, Math.floor(patch.lastSyncedId))
+        : currentLastId;
+    const nextUrl =
+      patch.bridgeUrl !== undefined ? validateSafeBridgeUrl(patch.bridgeUrl) : currentUrl;
+    const nextInterval =
+      typeof patch.pollIntervalSec === 'number' && ALLOWED_BRIDGE_INTERVALS.has(patch.pollIntervalSec)
+        ? patch.pollIntervalSec
+        : currentInterval;
+    const nextAuto =
+      typeof patch.autoEnabled === 'boolean' ? (patch.autoEnabled ? 1 : 0) : currentAuto;
+    const now = new Date().toISOString();
+
+    const stmt = db.prepare(`
+      INSERT INTO zk_bridge_state (id, last_synced_id, bridge_url, poll_interval_sec, auto_enabled, updated_at)
+      VALUES ('default', ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        last_synced_id = MAX(zk_bridge_state.last_synced_id, excluded.last_synced_id),
+        bridge_url = excluded.bridge_url,
+        poll_interval_sec = excluded.poll_interval_sec,
+        auto_enabled = excluded.auto_enabled,
+        updated_at = excluded.updated_at
+    `);
+    stmt.run([nextLastId, nextUrl, nextInterval, nextAuto, now]);
+    stmt.free();
+    saveSqliteDb();
+
+    const digest = await readOnlyPunchConnector.getPunchDigestSnapshot();
+    return {
+      lastSyncedId: nextLastId,
+      bridgeUrl: nextUrl,
+      pollIntervalSec: nextInterval,
+      autoEnabled: nextAuto === 1,
+      totalPunchLogs: digest.punchCount,
+      updatedAt: now
+    };
+  });
+}
+
+export async function ingestBridgePunchesToSqlite(params: {
+  records: LiveBridgePunchRecord[];
+  lastSyncedId?: number;
+  bridgeUrl?: string;
+  actorEmail?: string;
+}): Promise<{
+  success: boolean;
+  receivedCount: number;
+  insertedCount: number;
+  duplicatesSkipped: number;
+  unmappedCount: number;
+  invalidCount: number;
+  totalInDatabase: number;
+  lastSyncedId: number;
+  insertedPunches: Array<{
+    id: string;
+    employeeId: string;
+    employeeName?: string;
+    department?: string;
+    punchDatetime: string;
+    deviceId: string;
+    deviceName: string;
+    deviceIP: string;
+    serialNumber: string;
+    deviceUserId: string;
+    verifyCode: number;
+    status: number;
+    source: string;
+    importFormat: 'standard';
+  }>;
+}> {
+  const incoming = Array.isArray(params.records) ? params.records : [];
+  const safeBridgeUrl =
+    params.bridgeUrl !== undefined ? validateSafeBridgeUrl(params.bridgeUrl) : undefined;
+
+  return withSqliteWriteLock(async () => {
+    const db = await getSqliteDb();
+    ensureZkBridgeStateTable(db);
+    const ctx = loadSystemContext(db, db);
+    const now = new Date().toISOString();
+
+    // Index devices by SN, IP, and ID so incoming bridge SN maps cleanly to registered terminals
+    const deviceBySn = new Map<string, { id: string; name: string; ip: string; sn: string; direction: 'AUTO' | 'IN' | 'OUT'; raw: any }>();
+    const deviceByIp = new Map<string, { id: string; name: string; ip: string; sn: string; direction: 'AUTO' | 'IN' | 'OUT'; raw: any }>();
+
+    for (const spec of VERIFIED_ZK_FLEET) {
+      const info = {
+        id: spec.id,
+        name: spec.name,
+        ip: spec.ip,
+        sn: spec.serialNumber,
+        direction: (spec.direction as 'AUTO' | 'IN' | 'OUT') || 'AUTO',
+        raw: spec
+      };
+      deviceBySn.set(spec.serialNumber, info);
+      deviceByIp.set(spec.ip, info);
+    }
+
+    try {
+      const dRes = db.exec('SELECT id, data FROM zk_devices');
+      if (dRes.length > 0) {
+        for (const r of dRes[0].values) {
+          const id = String(r[0] || '').trim();
+          let d: any = {};
+          try { d = JSON.parse(String(r[1] || '{}')); } catch {}
+          const sn = String(d.serialNumber || '').trim();
+          const ip = String(d.ip || '').trim();
+          const dir: 'AUTO' | 'IN' | 'OUT' =
+            d.direction === 'IN' || d.direction === 'OUT' ? d.direction : 'AUTO';
+          const entry = {
+            id,
+            name: String(d.name || id),
+            ip,
+            sn,
+            direction: dir,
+            raw: d
+          };
+          if (sn) deviceBySn.set(sn, entry);
+          if (ip) deviceByIp.set(ip, entry);
+        }
+      }
+    } catch {}
+
+    // Deduplicate strictly by (sn, user_id, timestamp) and existing punch_logs rows
+    const existingSnUserTs = new Set<string>();
+    try {
+      const pRes = db.exec(
+        'SELECT device_id, device_ip, employee_no, punch_datetime, raw_data FROM punch_logs'
+      );
+      if (pRes.length > 0) {
+        for (const r of pRes[0].values) {
+          const devId = String(r[0] || '').trim();
+          const devIp = String(r[1] || '').trim();
+          const empNo = String(r[2] || '').trim();
+          const dt = String(r[3] || '').trim().replace(' ', 'T').slice(0, 19);
+          let snFromRaw = '';
+          if (r[4]) {
+            try {
+              const rawObj = JSON.parse(String(r[4]));
+              snFromRaw = String(rawObj?.serialNumber || rawObj?.sn || '').trim();
+            } catch {}
+          }
+          if (!snFromRaw && devIp) {
+            snFromRaw = deviceByIp.get(devIp)?.sn || '';
+          }
+          if (empNo && dt) {
+            if (snFromRaw) existingSnUserTs.add(`${snFromRaw}|${empNo}|${dt}`);
+            if (devId) existingSnUserTs.add(`${devId}|${empNo}|${dt}`);
+            if (devIp) existingSnUserTs.add(`${devIp}|${empNo}|${dt}`);
+          }
+        }
+      }
+    } catch {}
+
+    let currentLastId = 0;
+    try {
+      const stRes = db.exec("SELECT last_synced_id FROM zk_bridge_state WHERE id = 'default' LIMIT 1");
+      if (stRes.length > 0 && stRes[0].values.length > 0) {
+        currentLastId = Math.max(0, Math.floor(Number(stRes[0].values[0][0] ?? 0) || 0));
+      }
+    } catch {}
+
+    let maxRecordId = currentLastId;
+    if (typeof params.lastSyncedId === 'number' && Number.isFinite(params.lastSyncedId) && params.lastSyncedId > maxRecordId) {
+      maxRecordId = Math.floor(params.lastSyncedId);
+    }
+
+    let insertedCount = 0;
+    let duplicatesSkipped = 0;
+    let unmappedCount = 0;
+    let invalidCount = 0;
+    const seenInBatch = new Set<string>();
+    const perDeviceStats = new Map<string, { inserted: number; duplicates: number; lastPunch: string; sn: string; name: string; ip: string }>();
+    const insertedPunches: Array<{
+      id: string;
+      employeeId: string;
+      employeeName?: string;
+      department?: string;
+      punchDatetime: string;
+      deviceId: string;
+      deviceName: string;
+      deviceIP: string;
+      serialNumber: string;
+      deviceUserId: string;
+      verifyCode: number;
+      status: number;
+      source: string;
+      importFormat: 'standard';
+    }> = [];
+
+    const punchStmt = db.prepare(`
+      INSERT OR IGNORE INTO punch_logs (
+        id, device_id, device_name, device_ip, employee_no, employee_id,
+        employee_name, department, punch_datetime, verify_code, work_code,
+        in_out_mode, direction, source, mapping_status, raw_data, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    `);
+    const unmappedStmt = db.prepare(`
+      INSERT OR IGNORE INTO zk_unmapped_punches (
+        id, device_id, device_user_id, punch_datetime, data, created_at
+      ) VALUES (?, ?, ?, ?, ?, ?)
+    `);
+
+    try { db.run('ROLLBACK'); } catch {}
+    db.run('BEGIN TRANSACTION');
+
+    try {
+      for (const rec of incoming) {
+        const recId = Number(rec?.id);
+        if (Number.isFinite(recId) && recId > maxRecordId) {
+          maxRecordId = Math.floor(recId);
+        }
+
+        const sn = String(rec?.sn || '').trim();
+        const userId = String(rec?.user_id || '').trim();
+        const dt = normalizeZkDateTime(rec?.timestamp);
+        if (!sn || !userId || !dt) {
+          invalidCount++;
+          continue;
+        }
+
+        const matchedDev =
+          deviceBySn.get(sn) ||
+          (rec?.device_ip ? deviceByIp.get(String(rec.device_ip).trim()) : undefined);
+        const deviceId = matchedDev?.id || `zk_${sn}`;
+        const deviceName = String(rec?.device_name || matchedDev?.name || sn).trim();
+        const deviceIp = String(rec?.device_ip || matchedDev?.ip || '').trim();
+        const direction = matchedDev?.direction || 'AUTO';
+
+        if (!perDeviceStats.has(deviceId)) {
+          perDeviceStats.set(deviceId, { inserted: 0, duplicates: 0, lastPunch: dt, sn, name: deviceName, ip: deviceIp });
+        }
+        const devStat = perDeviceStats.get(deviceId)!;
+        if (dt > devStat.lastPunch) devStat.lastPunch = dt;
+
+        const batchKey = `${sn}|${userId}|${dt}`;
+        const devKey = `${deviceId}|${userId}|${dt}`;
+        if (seenInBatch.has(batchKey) || existingSnUserTs.has(batchKey) || existingSnUserTs.has(devKey)) {
+          duplicatesSkipped++;
+          devStat.duplicates++;
+          continue;
+        }
+        seenInBatch.add(batchKey);
+
+        const resolved = resolveEmployeeForDeviceUser(ctx, userId);
+        let mappingStatus: 'mapped' | 'unmapped' | 'inactive' | 'pre_joining' = 'mapped';
+        let empId = resolved.employeeId || '';
+
+        if (resolved.isInactive) {
+          mappingStatus = 'inactive';
+        } else if (!empId || !resolved.isActive) {
+          mappingStatus = 'unmapped';
+          empId = '';
+        } else {
+          const jDate = ctx.empJoiningDates.get(empId);
+          if (jDate && dt.slice(0, 10) < jDate) {
+            mappingStatus = 'pre_joining';
+          }
+        }
+
+        const empName = String(empId ? ctx.empNames.get(empId) || '' : '').trim();
+        const department = String(empId ? ctx.empDepartments.get(empId) || '' : '').trim();
+        const verifyCode = Number(rec?.punch_type ?? 0) || 0;
+        const inOutMode = Number(rec?.status ?? 0) || 0;
+        const dtCompact = dt.replace(/[:.-]/g, '');
+        const pId = `zk_${deviceId}_${userId}_${dtCompact}_v${verifyCode}_w0`.replace(/[^a-zA-Z0-9_-]/g, '_');
+
+        if (ctx.existingPunchIds.has(pId)) {
+          duplicatesSkipped++;
+          devStat.duplicates++;
+          continue;
+        }
+
+        const rawDataObj: Record<string, any> = {
+          id: pId,
+          employeeId: empId || userId,
+          employeeNo: userId,
+          ...(empName ? { employeeName: empName } : {}),
+          ...(department ? { department } : {}),
+          punchDatetime: dt,
+          deviceId,
+          deviceName,
+          deviceIP: deviceIp,
+          serialNumber: sn,
+          sn,
+          deviceUserId: userId,
+          verifyCode,
+          verifyMode: verifyCode,
+          workCode: 0,
+          inOutMode,
+          status: inOutMode,
+          direction,
+          mappingStatus,
+          source: 'ZKTeco',
+          bridgeSyncedAt: rec?.synced_at || now,
+          syncTime: now,
+          transactionId: pId,
+          location: deviceIp ? `${deviceName} (${deviceIp})` : deviceName,
+          importFormat: 'standard'
+        };
+
+        punchStmt.run([
+          pId,
+          deviceId,
+          deviceName,
+          deviceIp,
+          userId,
+          empId,
+          empName,
+          department,
+          dt,
+          verifyCode,
+          0,
+          inOutMode,
+          direction,
+          'ZKTeco',
+          mappingStatus,
+          JSON.stringify(rawDataObj),
+          now
+        ]);
+
+        const modified = Number(db.getRowsModified() || 0);
+        if (modified > 0) {
+          insertedCount++;
+          devStat.inserted++;
+          ctx.existingPunchIds.add(pId);
+          existingSnUserTs.add(batchKey);
+          existingSnUserTs.add(devKey);
+
+          if (mappingStatus === 'mapped' && empId) {
+            insertedPunches.push({
+              id: pId,
+              employeeId: empId,
+              employeeName: empName || undefined,
+              department: department || undefined,
+              punchDatetime: dt,
+              deviceId,
+              deviceName,
+              deviceIP: deviceIp,
+              serialNumber: sn,
+              deviceUserId: userId,
+              verifyCode,
+              status: inOutMode,
+              source: 'ZKTeco',
+              importFormat: 'standard'
+            });
+          } else if (mappingStatus === 'unmapped') {
+            unmappedCount++;
+            const unmKey = `${deviceId}|${userId}|${dt}`;
+            if (!ctx.existingUnmappedKeys.has(unmKey)) {
+              const uId = `unm_${deviceId}_${userId}_${dtCompact}`.replace(/[^a-zA-Z0-9_-]/g, '_');
+              const uObj = {
+                id: uId,
+                deviceId,
+                deviceName,
+                deviceIP: deviceIp,
+                deviceUserId: userId,
+                punchDateTime: dt,
+                verifyCode,
+                workCode: 0,
+                inOutMode,
+                direction,
+                status: 'pending',
+                detectedAt: now,
+                transactionId: pId
+              };
+              unmappedStmt.run([uId, deviceId, userId, dt, JSON.stringify(uObj), now]);
+              ctx.existingUnmappedKeys.add(unmKey);
+            }
+          }
+        } else {
+          duplicatesSkipped++;
+          devStat.duplicates++;
+        }
+      }
+
+      // Persist monotonic last_synced_id in zk_bridge_state
+      const stateStmt = db.prepare(`
+        INSERT INTO zk_bridge_state (id, last_synced_id, bridge_url, poll_interval_sec, auto_enabled, updated_at)
+        VALUES ('default', ?, COALESCE((SELECT bridge_url FROM zk_bridge_state WHERE id='default'), ?), COALESCE((SELECT poll_interval_sec FROM zk_bridge_state WHERE id='default'), 10), COALESCE((SELECT auto_enabled FROM zk_bridge_state WHERE id='default'), 0), ?)
+        ON CONFLICT(id) DO UPDATE SET
+          last_synced_id = MAX(zk_bridge_state.last_synced_id, excluded.last_synced_id),
+          bridge_url = COALESCE(?, zk_bridge_state.bridge_url),
+          updated_at = excluded.updated_at
+      `);
+      stateStmt.run([
+        maxRecordId,
+        safeBridgeUrl || DEFAULT_BRIDGE_URL,
+        now,
+        safeBridgeUrl || null
+      ]);
+      stateStmt.free();
+
+      // Update device lastSync metadata when new records arrived
+      if (perDeviceStats.size > 0 && insertedCount > 0) {
+        const upDevStmt = db.prepare('UPDATE zk_devices SET data = ?, updated_at = ? WHERE id = ?');
+        for (const [devId, st] of perDeviceStats.entries()) {
+          if (st.inserted <= 0) continue;
+          const cntRes = db.exec('SELECT COUNT(*) FROM punch_logs WHERE device_id = ?', [devId]);
+          const devLogCount = Number(cntRes?.[0]?.values?.[0]?.[0] || 0);
+          const existingInfo = deviceBySn.get(st.sn) || (st.ip ? deviceByIp.get(st.ip) : undefined);
+          if (existingInfo?.raw) {
+            const updatedDev = {
+              ...existingInfo.raw,
+              status: 'online',
+              connectionStatus: 'Connected',
+              lastConnection: now,
+              lastSync: now,
+              lastSuccessfulSync: now,
+              lastNewRecords: st.inserted,
+              lastDuplicatesSkipped: st.duplicates,
+              logCount: devLogCount
+            };
+            upDevStmt.run([JSON.stringify(updatedDev), now, devId]);
+          }
+        }
+        upDevStmt.free();
+      }
+
+      db.run('COMMIT');
+    } catch (err) {
+      try { db.run('ROLLBACK'); } catch {}
+      throw err;
+    } finally {
+      punchStmt.free();
+      unmappedStmt.free();
+    }
+
+    let totalInDatabase = 0;
+    try {
+      const cRes = db.exec('SELECT COUNT(*) FROM punch_logs');
+      totalInDatabase = Number(cRes?.[0]?.values?.[0]?.[0] || 0);
+    } catch {}
+
+    if (insertedCount > 0 || maxRecordId > currentLastId || safeBridgeUrl) {
+      saveSqliteDb();
+      readOnlyPunchConnector.resetSnapshotCache();
+    }
+
+    if (insertedCount > 0) {
+      broadcastSseEvent('PunchSnapshotUpdated', {
+        action: 'bridge_incremental_sync',
+        actor: params.actorEmail || 'Live Python Bridge',
+        insertedCount,
+        duplicatesSkipped,
+        totalInDatabase,
+        lastSyncedId: maxRecordId
+      });
+    }
+
+    return {
+      success: true,
+      receivedCount: incoming.length,
+      insertedCount,
+      duplicatesSkipped,
+      unmappedCount,
+      invalidCount,
+      totalInDatabase,
+      lastSyncedId: maxRecordId,
+      insertedPunches
+    };
+  });
+}
+

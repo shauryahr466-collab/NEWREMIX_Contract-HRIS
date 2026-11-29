@@ -12,6 +12,10 @@ import {
   withPunchLogsWriteLock,
   withReadOnlyPunchLogsSnapshot,
 } from './punchLogsDb.js';
+import {
+  isPunchLogsWriteProtected,
+  withReadOnlyPunchConnection,
+} from './readOnlyPunchConnector.js';
 import type {
   Employee,
   ForceAttendanceRecord,
@@ -361,37 +365,43 @@ export async function reconcileHolidaysAndPreventOverlapsInSqlite(options?: {
   success: boolean;
   holidaysSynced: number;
   redundantPunchesRemoved: number;
+  readOnlySkippedDeletes?: number;
   conflictingForceAttendanceRemoved: number;
   report: HolidayValidationReport;
 }> {
-  const reconResult = await withSqliteWriteLock(() =>
-    withPunchLogsWriteLock(async () => {
-      try {
-        createDatabaseBackup('before_holiday_overlap_reconcile');
-      } catch {}
+  const protectedReadOnly = isPunchLogsWriteProtected();
+  const runRecon = async (punchDb: any | null) => {
+    try {
+      createDatabaseBackup('before_holiday_overlap_reconcile');
+    } catch {}
 
-      const db = await getSqliteDb();
-      const punchDb = await getPunchLogsDb();
-      try { db.run('ROLLBACK'); } catch {}
-      if (punchDb !== db) { try { punchDb.run('ROLLBACK'); } catch {} }
-      db.run('BEGIN TRANSACTION');
-      if (punchDb !== db) punchDb.run('BEGIN TRANSACTION');
+    const db = await getSqliteDb();
+    try { db.run('ROLLBACK'); } catch {}
+    if (punchDb && punchDb !== db) { try { punchDb.run('ROLLBACK'); } catch {} }
+    db.run('BEGIN TRANSACTION');
+    if (!protectedReadOnly && punchDb && punchDb !== db) punchDb.run('BEGIN TRANSACTION');
 
-      const syncRes = syncHolidaysMasterTableInDb(db);
-      const snapshot = loadSqliteAttendanceSnapshotData(db, punchDb);
+    const syncRes = syncHolidaysMasterTableInDb(db);
+    const snapshot = protectedReadOnly
+      ? await withReadOnlyPunchConnection((roPunchDb) => loadSqliteAttendanceSnapshotData(db, roPunchDb))
+      : loadSqliteAttendanceSnapshotData(db, punchDb);
 
-      const auditBefore = auditAttendanceAgainstHolidays({
-        punches: snapshot.punches,
-        employees: snapshot.employees,
-        holidays: syncRes.holidays,
-        settings: snapshot.settings,
-        shiftAssignments: snapshot.shiftAssignments,
-        forceAttendanceRecords: snapshot.forceAttendanceRecords,
-        holidaysSyncedToTable: syncRes.syncedCount,
-      });
+    const auditBefore = auditAttendanceAgainstHolidays({
+      punches: snapshot.punches,
+      employees: snapshot.employees,
+      holidays: syncRes.holidays,
+      settings: snapshot.settings,
+      shiftAssignments: snapshot.shiftAssignments,
+      forceAttendanceRecords: snapshot.forceAttendanceRecords,
+      holidaysSyncedToTable: syncRes.syncedCount,
+    });
 
-      let redundantPunchesRemoved = 0;
-      if (auditBefore.redundantPunchIdsToClean.length > 0) {
+    let redundantPunchesRemoved = 0;
+    let readOnlySkippedDeletes = 0;
+    if (auditBefore.redundantPunchIdsToClean.length > 0) {
+      if (protectedReadOnly || !punchDb) {
+        readOnlySkippedDeletes = auditBefore.redundantPunchIdsToClean.length;
+      } else {
         const delStmt = punchDb.prepare('DELETE FROM punch_logs WHERE id = ?');
         for (const punchId of auditBefore.redundantPunchIdsToClean) {
           delStmt.run([punchId]);
@@ -399,63 +409,78 @@ export async function reconcileHolidaysAndPreventOverlapsInSqlite(options?: {
         }
         delStmt.free();
       }
+    }
 
-      let conflictingForceAttendanceRemoved = 0;
-      if (options?.removeConflictingForceAttendance !== false) {
-        const holidaySet = new Set(syncRes.holidays.map(h => h.date));
-        const lockedSet = new Set(
-          syncRes.holidays
-            .filter(h => h.preventPunches || snapshot.settings.holidayPunchPolicy === 'block_all')
-            .map(h => h.date)
-        );
-        const delFaStmt = db.prepare('DELETE FROM force_attendance WHERE id = ?');
-        for (const fa of snapshot.forceAttendanceRecords) {
-          const dKey = String(fa.date || '').slice(0, 10);
-          if (!holidaySet.has(dKey)) continue;
-          const status = String(fa.status || '').trim();
-          if (lockedSet.has(dKey) && status !== 'Public Holiday' && status !== 'Holiday') {
-            delFaStmt.run([fa.id]);
-            conflictingForceAttendanceRemoved++;
-          }
-        }
-        delFaStmt.free();
-      }
-
-      // Write reconciliation entry to audit_logs
-      const now = new Date().toISOString();
-      const auditId = `audit_hol_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-      const auditPayload = {
-        id: auditId,
-        employeeId: 'SYSTEM',
-        employeeName: 'Public Holiday Validation Service',
-        date: now.slice(0, 10),
-        field: 'Holiday Validation & Overlap Cleanup',
-        oldValue: `${auditBefore.overlapConflictsCount} holiday conflicts`,
-        newValue: `${redundantPunchesRemoved} redundant punches removed from Database.db, ${syncRes.syncedCount} holidays synced`,
-        changedBy: options?.reconcileByUser || 'System Admin',
-        timestamp: now,
-        changedAt: now,
-        action: 'UPDATE',
-        remarks: 'Cross-referenced punch logs in Database.db with Public Holiday master database and pruned overlapping holiday punches.',
-      };
-      const auditStmt = db.prepare(
-        'INSERT INTO audit_logs (id, employee_id, date, data, created_at) VALUES (?, ?, ?, ?, ?)'
+    let conflictingForceAttendanceRemoved = 0;
+    if (options?.removeConflictingForceAttendance !== false) {
+      const holidaySet = new Set(syncRes.holidays.map(h => h.date));
+      const lockedSet = new Set(
+        syncRes.holidays
+          .filter(h => h.preventPunches || snapshot.settings.holidayPunchPolicy === 'block_all')
+          .map(h => h.date)
       );
-      auditStmt.run([auditId, 'SYSTEM', now.slice(0, 10), JSON.stringify(auditPayload), now]);
-      auditStmt.free();
+      const delFaStmt = db.prepare('DELETE FROM force_attendance WHERE id = ?');
+      for (const fa of snapshot.forceAttendanceRecords) {
+        const dKey = String(fa.date || '').slice(0, 10);
+        if (!holidaySet.has(dKey)) continue;
+        const status = String(fa.status || '').trim();
+        if (lockedSet.has(dKey) && status !== 'Public Holiday' && status !== 'Holiday') {
+          delFaStmt.run([fa.id]);
+          conflictingForceAttendanceRemoved++;
+        }
+      }
+      delFaStmt.free();
+    }
 
-      if (punchDb !== db) punchDb.run('COMMIT');
-      db.run('COMMIT');
-      saveSqliteDb();
-      if (punchDb !== db) savePunchLogsDb();
+    // Write reconciliation entry to audit_logs
+    const now = new Date().toISOString();
+    const auditId = `audit_hol_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
+    const auditPayload = {
+      id: auditId,
+      employeeId: 'SYSTEM',
+      employeeName: 'Public Holiday Validation Service',
+      date: now.slice(0, 10),
+      field: 'Holiday Validation & Overlap Cleanup',
+      oldValue: `${auditBefore.overlapConflictsCount} holiday conflicts`,
+      newValue: protectedReadOnly
+        ? `Read-Only Punch Connector active (${readOnlySkippedDeletes} punch deletes skipped), ${syncRes.syncedCount} holidays synced`
+        : `${redundantPunchesRemoved} redundant punches removed from Database.db, ${syncRes.syncedCount} holidays synced`,
+      changedBy: options?.reconcileByUser || 'System Admin',
+      timestamp: now,
+      changedAt: now,
+      action: 'UPDATE',
+      remarks: protectedReadOnly
+        ? 'Cross-referenced read-only punch snapshot against Public Holiday master database without mutating punch_logs.'
+        : 'Cross-referenced punch logs in Database.db with Public Holiday master database and pruned overlapping holiday punches.',
+    };
+    const auditStmt = db.prepare(
+      'INSERT INTO audit_logs (id, employee_id, date, data, created_at) VALUES (?, ?, ?, ?, ?)'
+    );
+    auditStmt.run([auditId, 'SYSTEM', now.slice(0, 10), JSON.stringify(auditPayload), now]);
+    auditStmt.free();
 
-      return {
-        holidaysSynced: syncRes.syncedCount,
-        redundantPunchesRemoved,
-        conflictingForceAttendanceRemoved,
-      };
-    })
-  );
+    if (!protectedReadOnly && punchDb && punchDb !== db) punchDb.run('COMMIT');
+    db.run('COMMIT');
+    saveSqliteDb();
+    if (!protectedReadOnly && punchDb && punchDb !== db) savePunchLogsDb();
+
+    return {
+      holidaysSynced: syncRes.syncedCount,
+      redundantPunchesRemoved,
+      readOnlySkippedDeletes,
+      conflictingForceAttendanceRemoved,
+    };
+  };
+
+  const reconResult = await withSqliteWriteLock(() => {
+    if (protectedReadOnly) {
+      return runRecon(null);
+    }
+    return withPunchLogsWriteLock(async () => {
+      const punchDb = await getPunchLogsDb();
+      return runRecon(punchDb);
+    });
+  });
 
   const report = await generateSqliteHolidayValidationReport();
   return {

@@ -932,6 +932,34 @@ export interface Settings {
   holidayPunchPolicy?: HolidayPunchPolicy;
   payrollConfig?: PayrollConfig;
   platformConfig?: PlatformIntegrationsConfig;
+  zkBridgeUrl?: string;
+  zkBridgePollIntervalSec?: number;
+}
+
+export interface LiveBridgePunchRecord {
+  id: number;
+  sn: string;
+  device_name: string;
+  device_ip: string;
+  user_id: string;
+  timestamp: string;
+  punch_type: number;
+  status: number;
+  synced_at: string;
+}
+
+export interface LiveBridgeDeviceStatus {
+  sn: string;
+  device_name: string;
+  device_ip: string;
+  port: number;
+  model: string;
+  last_punch_timestamp: string | null;
+  last_sync_time: string | null;
+  status: 'Online' | 'Offline' | string;
+  online: boolean;
+  last_error?: string;
+  total_punches: number;
 }
 
 export type ActionState = 

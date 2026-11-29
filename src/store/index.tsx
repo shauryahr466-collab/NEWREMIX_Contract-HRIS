@@ -1,12 +1,12 @@
 import React, { createContext, useContext, useState, useEffect, useCallback, useMemo } from 'react';
-import type { Employee, RawPunch, ProcessedAttendance, Settings, ShiftAssignment, AssignmentLog, AttendanceException, AuditLog, OvertimeRecord, SBLRecord, ForceAttendanceRecord, ApprovalAuditRecord, PayrollRun, PayrollRecord, DisbursementMethod, ZkDevice, ZkUserMapping, ZkSyncLog, ZkUnmappedPunch, EmployeeMovement, SystemUser, ModuleKey } from '../types';
+import type { Employee, RawPunch, ProcessedAttendance, Settings, ShiftAssignment, AssignmentLog, AttendanceException, AuditLog, OvertimeRecord, SBLRecord, ForceAttendanceRecord, ApprovalAuditRecord, PayrollRun, PayrollRecord, DisbursementMethod, ZkDevice, ZkUserMapping, ZkSyncLog, ZkUnmappedPunch, EmployeeMovement, SystemUser, ModuleKey, LiveBridgeDeviceStatus, LiveBridgePunchRecord } from '../types';
 import type { FieldAttendanceRecord } from '../types/attendanceAudit';
 import { processPunches, detectExceptions } from '../lib/engine';
 import { generatePayrollRun, calculateTaxAndDeductions, DEFAULT_PAYROLL_CONFIG } from '../lib/payrollEngine';
 import { logAdminOverride, normalizeAuditLog } from '../lib/audit';
 import { normalizeEmployeeId } from '../lib/utils';
 import { isEmployeeInUserScope, normalizeSystemUser } from '../lib/accessControl';
-import { saveLocalTable, saveLocalTableDetailed, fetchLocalTable, fetchLocalBootstrap, deleteLocalTableRecords, deleteLocalTableDetailed, purgeLocalTable } from '../lib/localClient';
+import { saveLocalTable, saveLocalTableDetailed, fetchLocalTable, fetchLocalBootstrap, deleteLocalTableRecords, deleteLocalTableDetailed, purgeLocalTable, purgeLocalTableDetailed } from '../lib/localClient';
 import { authFetch, clearInMemorySession, registerUnauthorizedHandler } from '../lib/authSession';
 import { buildHolidayMasterMap, validatePunchesAgainstHolidays, validateForceAttendanceAgainstHolidays } from '../lib/holidayValidation';
 import { toast } from 'sonner';
@@ -173,6 +173,25 @@ interface StoreState {
   clearZkSyncLogs: () => Promise<void>;
   refreshZkTablesFromSqlite: () => Promise<any>;
 
+  // Live Python Bridge Incremental Sync State & Actions
+  liveBridgeUrl: string;
+  liveBridgeIntervalSec: number;
+  liveBridgeRunning: boolean;
+  liveBridgeIsSyncing: boolean;
+  liveBridgeLastSyncedId: number;
+  liveBridgeSessionSyncedCount: number;
+  liveBridgeTotalSyncedCount: number;
+  liveBridgeDevices: LiveBridgeDeviceStatus[];
+  liveBridgeLastCheckAt: string | null;
+  liveBridgeLastSyncAt: string | null;
+  liveBridgeError: string | null;
+  setLiveBridgeUrl: (url: string) => Promise<void>;
+  setLiveBridgeIntervalSec: (sec: number) => Promise<void>;
+  startLiveBridgeSync: () => Promise<void>;
+  stopLiveBridgeSync: () => Promise<void>;
+  syncLiveBridgeNow: (silent?: boolean) => Promise<{ insertedCount: number; duplicatesSkipped: number; totalReceived: number; error?: string }>;
+  refreshBridgeDeviceStatus: (urlOverride?: string) => Promise<LiveBridgeDeviceStatus[]>;
+
   // Field Attendance Audit State
   fieldRecords: FieldAttendanceRecord[];
   fieldMusterFileName: string;
@@ -292,6 +311,52 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const [globalSearchTerm, setGlobalSearchTerm] = useState('');
   const [isOtpVerified, setIsOtpVerifiedState] = useState<boolean>(true);
   const hasAttemptedZkDeviceSeed = React.useRef(false);
+
+  const DEFAULT_BRIDGE_URL = 'http://localhost:8000';
+  const DEFAULT_BRIDGE_DEVICES: LiveBridgeDeviceStatus[] = useMemo(() => ([
+    { device_name: 'Time Office 2', sn: 'BRC7233360063', device_ip: '192.168.117.204', port: 4370, model: 'MB2000/ID', status: 'Offline', online: false, last_punch_timestamp: null, last_sync_time: null, total_punches: 0 },
+    { device_name: 'Time Office 1', sn: 'BRC7233360027', device_ip: '192.168.117.201', port: 4370, model: 'MB2000/ID', status: 'Offline', online: false, last_punch_timestamp: null, last_sync_time: null, total_punches: 0 },
+    { device_name: 'ISTS Office', sn: 'MFP3241900135', device_ip: '192.168.13.103', port: 4370, model: 'MB2000', status: 'Offline', online: false, last_punch_timestamp: null, last_sync_time: null, total_punches: 0 }
+  ]), []);
+
+  const [liveBridgeUrl, setLiveBridgeUrlState] = useState<string>(() => {
+    return localStorage.getItem('hris_zk_bridge_url') || DEFAULT_BRIDGE_URL;
+  });
+  const [liveBridgeIntervalSec, setLiveBridgeIntervalSecState] = useState<number>(() => {
+    const raw = Number(localStorage.getItem('hris_zk_bridge_interval_sec'));
+    return [0, 5, 10, 30].includes(raw) ? raw : 10;
+  });
+  const [liveBridgeRunning, setLiveBridgeRunningState] = useState<boolean>(() => {
+    return localStorage.getItem('hris_zk_bridge_running') === 'true';
+  });
+  const [liveBridgeIsSyncing, setLiveBridgeIsSyncing] = useState<boolean>(false);
+  const [liveBridgeLastSyncedId, setLiveBridgeLastSyncedIdState] = useState<number>(() => {
+    const raw = Number(localStorage.getItem('hris_zk_bridge_last_synced_id'));
+    return Number.isFinite(raw) && raw >= 0 ? Math.floor(raw) : 0;
+  });
+  const [liveBridgeSessionSyncedCount, setLiveBridgeSessionSyncedCount] = useState<number>(0);
+  const [liveBridgeTotalSyncedCount, setLiveBridgeTotalSyncedCount] = useState<number>(0);
+  const [liveBridgeDevices, setLiveBridgeDevices] = useState<LiveBridgeDeviceStatus[]>(DEFAULT_BRIDGE_DEVICES);
+  const [liveBridgeLastCheckAt, setLiveBridgeLastCheckAt] = useState<string | null>(null);
+  const [liveBridgeLastSyncAt, setLiveBridgeLastSyncAt] = useState<string | null>(null);
+  const [liveBridgeError, setLiveBridgeError] = useState<string | null>(null);
+
+  const punchesRef = React.useRef<RawPunch[]>(punches);
+  useEffect(() => {
+    punchesRef.current = punches;
+  }, [punches]);
+
+  const liveBridgeLastSyncedIdRef = React.useRef<number>(liveBridgeLastSyncedId);
+  useEffect(() => {
+    liveBridgeLastSyncedIdRef.current = liveBridgeLastSyncedId;
+  }, [liveBridgeLastSyncedId]);
+
+  const liveBridgeUrlRef = React.useRef<string>(liveBridgeUrl);
+  useEffect(() => {
+    liveBridgeUrlRef.current = liveBridgeUrl;
+  }, [liveBridgeUrl]);
+
+  const bridgeSyncInFlightRef = React.useRef<boolean>(false);
 
   const setCurrentUserProfile = useCallback((profile: SystemUser | null) => {
     const normalized = profile ? normalizeSystemUser(profile) : null;
@@ -821,10 +886,19 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   }, [computePunchesDigest]);
 
   const clearPunches = useCallback(async (onProgress?: (msg: string) => void) => {
+    if (onProgress) onProgress('Purging punches from SQLite database...');
+    const res = await purgeLocalTableDetailed('punches');
+    if (!res.ok) {
+      if (res.readOnlyProtected) {
+        toast.warning(res.error || 'Punch logs are protected by Read-Only Punch Connector.');
+        if (onProgress) onProgress('Blocked: Read-Only Punch Connector prevented clearing punches.');
+      } else {
+        toast.error(res.error || 'Failed to clear punch logs.');
+      }
+      return;
+    }
     setPunchesState([]);
     lastPunchDigestRef.current = '0';
-    if (onProgress) onProgress('Purging punches from SQLite database...');
-    await purgeLocalTable('punches');
     if (onProgress) onProgress('All punch records cleared from SQLite.');
   }, []);
 
@@ -2246,7 +2320,15 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       }
 
       if (newPunchesToSave.length > 0) {
-        await saveLocalTable('punches', newPunchesToSave);
+        const punchSaveRes = await saveLocalTableDetailed('punches', newPunchesToSave);
+        if (!punchSaveRes.success) {
+          if (punchSaveRes.readOnlyProtected) {
+            toast.warning(punchSaveRes.error || 'Employee ID mapping saved, while raw punch logs remain read-only protected.');
+            return;
+          }
+          toast.error(punchSaveRes.error || 'Failed to save mapped punches');
+          return;
+        }
         setPunchesState(prev => {
           const pMap = new Map(prev.map(x => [x.id, x]));
           newPunchesToSave.forEach(p => pMap.set(p.id, p));
@@ -2257,7 +2339,11 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       }
 
       if (updatedUnmappedToSave.length > 0) {
-        await saveLocalTable('zk_unmapped_punches', updatedUnmappedToSave);
+        const unmappedSaveRes = await saveLocalTableDetailed('zk_unmapped_punches', updatedUnmappedToSave);
+        if (!unmappedSaveRes.success) {
+          toast.warning(unmappedSaveRes.error || 'Punch logs are read-only protected.');
+          return;
+        }
       }
 
       setZkUnmappedPunchesState(prev => {
@@ -2272,6 +2358,376 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       toast.error(e?.message || 'Failed to resolve unmapped punches');
     }
   }, [mapZkUser, employees, zkUnmappedPunches, punches, computePunchesDigest, refreshZkTablesFromSqlite]);
+
+  const normalizeValidBridgeUrl = useCallback((raw: string): string => {
+    const candidate = String(raw || '').trim() || DEFAULT_BRIDGE_URL;
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+      throw new Error('Bridge URL must start with http:// or https://');
+    }
+    return candidate.replace(/\/+$/, '');
+  }, []);
+
+  // Hydrate persisted Live Bridge state (lastSyncedId & total synced punches) when signed in
+  useEffect(() => {
+    if (!user) return;
+    let active = true;
+    authFetch('/api/zk/bridge/state')
+      .then((r) => (r.ok ? r.json() : null))
+      .then((data) => {
+        if (!active || !data?.success) return;
+        const localId = Number(localStorage.getItem('hris_zk_bridge_last_synced_id') || 0);
+        const serverId = Number(data.lastSyncedId || 0);
+        const mergedId = Math.max(Number.isFinite(localId) ? localId : 0, Number.isFinite(serverId) ? serverId : 0);
+        liveBridgeLastSyncedIdRef.current = mergedId;
+        setLiveBridgeLastSyncedIdState(mergedId);
+        localStorage.setItem('hris_zk_bridge_last_synced_id', String(mergedId));
+
+        if (typeof data.totalPunchLogs === 'number') {
+          setLiveBridgeTotalSyncedCount(data.totalPunchLogs);
+        }
+        const preferredUrl = settings?.zkBridgeUrl || data.bridgeUrl;
+        if (preferredUrl) {
+          try {
+            const cleanUrl = normalizeValidBridgeUrl(preferredUrl);
+            liveBridgeUrlRef.current = cleanUrl;
+            setLiveBridgeUrlState(cleanUrl);
+            localStorage.setItem('hris_zk_bridge_url', cleanUrl);
+          } catch {}
+        }
+      })
+      .catch(() => {});
+    return () => {
+      active = false;
+    };
+  }, [user?.email, settings?.zkBridgeUrl, normalizeValidBridgeUrl]);
+
+  const setLiveBridgeUrl = useCallback(async (rawUrl: string) => {
+    const cleanUrl = normalizeValidBridgeUrl(rawUrl);
+    liveBridgeUrlRef.current = cleanUrl;
+    setLiveBridgeUrlState(cleanUrl);
+    localStorage.setItem('hris_zk_bridge_url', cleanUrl);
+    try {
+      await authFetch('/api/zk/bridge/state', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ bridgeUrl: cleanUrl })
+      });
+    } catch {}
+  }, [normalizeValidBridgeUrl]);
+
+  const setLiveBridgeIntervalSec = useCallback(async (sec: number) => {
+    const valid = [0, 5, 10, 30].includes(sec) ? sec : 10;
+    setLiveBridgeIntervalSecState(valid);
+    localStorage.setItem('hris_zk_bridge_interval_sec', String(valid));
+    try {
+      await authFetch('/api/zk/bridge/state', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ pollIntervalSec: valid })
+      });
+    } catch {}
+  }, []);
+
+  const refreshBridgeDeviceStatus = useCallback(async (urlOverride?: string): Promise<LiveBridgeDeviceStatus[]> => {
+    const baseUrl = normalizeValidBridgeUrl(urlOverride || liveBridgeUrlRef.current);
+    try {
+      const controller = new AbortController();
+      const timer = window.setTimeout(() => controller.abort(), 5000);
+      const res = await fetch(`${baseUrl}/api/devices/status`, {
+        method: 'GET',
+        signal: controller.signal
+      });
+      window.clearTimeout(timer);
+      if (!res.ok) {
+        throw new Error(`Bridge status HTTP ${res.status}`);
+      }
+      const payload = await res.json();
+      const rawList: any[] = Array.isArray(payload)
+        ? payload
+        : Array.isArray(payload?.devices)
+          ? payload.devices
+          : [];
+      const bySn = new Map<string, any>();
+      rawList.forEach((d) => {
+        if (d?.sn) bySn.set(String(d.sn).trim(), d);
+      });
+      const merged: LiveBridgeDeviceStatus[] = DEFAULT_BRIDGE_DEVICES.map((def) => {
+        const hit = bySn.get(def.sn);
+        if (!hit) return def;
+        const isOnline = Boolean(hit.online ?? (String(hit.status || '').toLowerCase() === 'online' || hit.status === 'Connected'));
+        return {
+          device_name: String(hit.device_name || def.device_name),
+          sn: def.sn,
+          device_ip: String(hit.device_ip || hit.ip || def.device_ip),
+          port: Number(hit.port || def.port || 4370),
+          model: String(hit.model || def.model),
+          status: String(hit.status || (isOnline ? 'Online' : 'Offline')),
+          online: isOnline,
+          last_punch_timestamp: hit.last_punch_timestamp || null,
+          last_sync_time: hit.last_sync_time || null,
+          total_punches: typeof hit.total_punches === 'number' ? hit.total_punches : 0,
+          last_error: hit.last_error || undefined
+        };
+      });
+      setLiveBridgeDevices(merged);
+      setLiveBridgeLastCheckAt(new Date().toISOString());
+      setLiveBridgeError(null);
+      return merged;
+    } catch (e: any) {
+      const msg = e?.name === 'AbortError'
+        ? `Bridge timed out at ${baseUrl}. Ensure zk_bridge.py is running.`
+        : `Bridge unreachable at ${baseUrl}. Start zk_bridge.py on localhost:8000.`;
+      setLiveBridgeError(msg);
+      return liveBridgeDevices;
+    }
+  }, [DEFAULT_BRIDGE_DEVICES, liveBridgeDevices, normalizeValidBridgeUrl]);
+
+  const syncLiveBridgeNow = useCallback(async (silent = false) => {
+    if (bridgeSyncInFlightRef.current) {
+      return { insertedCount: 0, duplicatesSkipped: 0, totalReceived: 0 };
+    }
+    bridgeSyncInFlightRef.current = true;
+    setLiveBridgeIsSyncing(true);
+
+    let baseUrl = DEFAULT_BRIDGE_URL;
+    try {
+      baseUrl = normalizeValidBridgeUrl(liveBridgeUrlRef.current);
+    } catch (urlErr: any) {
+      const msg = urlErr?.message || 'Invalid Bridge API URL';
+      setLiveBridgeError(msg);
+      setLiveBridgeIsSyncing(false);
+      bridgeSyncInFlightRef.current = false;
+      if (!silent) toast.error(msg);
+      return { insertedCount: 0, duplicatesSkipped: 0, totalReceived: 0, error: msg };
+    }
+
+    try {
+      const afterId = liveBridgeLastSyncedIdRef.current || 0;
+      const controller = new AbortController();
+      const timer = window.setTimeout(() => controller.abort(), 8000);
+
+      const [newRes, statusRes] = await Promise.all([
+        fetch(`${baseUrl}/api/attendance/new?after_id=${encodeURIComponent(String(afterId))}`, {
+          method: 'GET',
+          signal: controller.signal
+        }),
+        fetch(`${baseUrl}/api/devices/status`, {
+          method: 'GET',
+          signal: controller.signal
+        }).catch(() => null)
+      ]);
+      window.clearTimeout(timer);
+
+      if (!newRes.ok) {
+        throw new Error(`Python Bridge returned HTTP ${newRes.status}`);
+      }
+
+      const newPayload = await newRes.json();
+      const incomingList: LiveBridgePunchRecord[] = Array.isArray(newPayload)
+        ? newPayload
+        : Array.isArray(newPayload?.records)
+          ? newPayload.records
+          : Array.isArray(newPayload?.punches)
+            ? newPayload.punches
+            : [];
+
+      if (statusRes && statusRes.ok) {
+        try {
+          const statusPayload = await statusRes.json();
+          const rawList: any[] = Array.isArray(statusPayload)
+            ? statusPayload
+            : Array.isArray(statusPayload?.devices)
+              ? statusPayload.devices
+              : [];
+          const bySn = new Map<string, any>();
+          rawList.forEach((d) => {
+            if (d?.sn) bySn.set(String(d.sn).trim(), d);
+          });
+          setLiveBridgeDevices(
+            DEFAULT_BRIDGE_DEVICES.map((def) => {
+              const hit = bySn.get(def.sn);
+              if (!hit) return def;
+              const isOnline = Boolean(hit.online ?? (String(hit.status || '').toLowerCase() === 'online' || hit.status === 'Connected'));
+              return {
+                device_name: String(hit.device_name || def.device_name),
+                sn: def.sn,
+                device_ip: String(hit.device_ip || hit.ip || def.device_ip),
+                port: Number(hit.port || def.port || 4370),
+                model: String(hit.model || def.model),
+                status: String(hit.status || (isOnline ? 'Online' : 'Offline')),
+                online: isOnline,
+                last_punch_timestamp: hit.last_punch_timestamp || null,
+                last_sync_time: hit.last_sync_time || null,
+                total_punches: typeof hit.total_punches === 'number' ? hit.total_punches : 0,
+                last_error: hit.last_error || undefined
+              };
+            })
+          );
+        } catch {}
+      }
+
+      setLiveBridgeLastCheckAt(new Date().toISOString());
+      setLiveBridgeError(null);
+
+      // Client-side deduplication by (sn, user_id, timestamp) before saving into DB & attendance store
+      const existingSnUserTs = new Set<string>();
+      for (const p of punchesRef.current) {
+        const dt = String(p.punchDatetime || '').replace(' ', 'T').slice(0, 19);
+        const snOrDev = String((p as any).serialNumber || p.deviceId || '').trim();
+        const uid = String(p.deviceUserId || (p as any).employeeNo || p.employeeId || '').trim();
+        if (snOrDev && uid && dt) {
+          existingSnUserTs.add(`${snOrDev}|${uid}|${dt}`);
+        }
+        if (p.deviceIP && uid && dt) {
+          existingSnUserTs.add(`${p.deviceIP}|${uid}|${dt}`);
+        }
+      }
+
+      const seenBatch = new Set<string>();
+      let maxIdSeen = afterId;
+      let localDups = 0;
+      const dedupedRecords: LiveBridgePunchRecord[] = [];
+
+      for (const rec of incomingList) {
+        const recId = Number(rec?.id);
+        if (Number.isFinite(recId) && recId > maxIdSeen) {
+          maxIdSeen = Math.floor(recId);
+        }
+        const sn = String(rec?.sn || '').trim();
+        const userId = String(rec?.user_id || '').trim();
+        const tsNorm = String(rec?.timestamp || '').trim().replace(' ', 'T').slice(0, 19);
+        if (!sn || !userId || !tsNorm) continue;
+
+        const key = `${sn}|${userId}|${tsNorm}`;
+        const ipKey = rec?.device_ip ? `${String(rec.device_ip).trim()}|${userId}|${tsNorm}` : '';
+        if (seenBatch.has(key) || existingSnUserTs.has(key) || (ipKey && existingSnUserTs.has(ipKey))) {
+          localDups++;
+          continue;
+        }
+        seenBatch.add(key);
+        dedupedRecords.push(rec);
+      }
+
+      if (dedupedRecords.length === 0 && maxIdSeen <= afterId) {
+        if (!silent) {
+          toast.info(
+            incomingList.length > 0
+              ? `All ${incomingList.length} records were already synced.`
+              : 'No new biometric punches since last sync.'
+          );
+        }
+        return { insertedCount: 0, duplicatesSkipped: localDups, totalReceived: incomingList.length };
+      }
+
+      const ingestRes = await authFetch('/api/zk/bridge/ingest', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          records: dedupedRecords,
+          lastSyncedId: maxIdSeen,
+          bridgeUrl: baseUrl
+        })
+      });
+      const ingestData = await ingestRes.json();
+      if (!ingestRes.ok || !ingestData?.success) {
+        throw new Error(ingestData?.error || 'Failed to store live bridge punches');
+      }
+
+      const nextLastId = Math.max(afterId, Number(ingestData.lastSyncedId || maxIdSeen));
+      liveBridgeLastSyncedIdRef.current = nextLastId;
+      setLiveBridgeLastSyncedIdState(nextLastId);
+      localStorage.setItem('hris_zk_bridge_last_synced_id', String(nextLastId));
+
+      const insertedCount = Number(ingestData.insertedCount || 0);
+      const serverDups = Number(ingestData.duplicatesSkipped || 0);
+      const totalDups = localDups + serverDups;
+
+      if (typeof ingestData.totalInDatabase === 'number') {
+        setLiveBridgeTotalSyncedCount(ingestData.totalInDatabase);
+      }
+
+      if (insertedCount > 0) {
+        setLiveBridgeSessionSyncedCount((prev) => prev + insertedCount);
+        setLiveBridgeLastSyncAt(new Date().toISOString());
+
+        const insertedPunches: RawPunch[] = Array.isArray(ingestData.insertedPunches)
+          ? ingestData.insertedPunches
+          : [];
+        if (insertedPunches.length > 0) {
+          setPunchesState((prev) => {
+            const pMap = new Map(prev.map((x) => [x.id, x]));
+            insertedPunches.forEach((p) => pMap.set(p.id, p));
+            const next = Array.from(pMap.values());
+            lastPunchDigestRef.current = computePunchesDigest(next);
+            return next;
+          });
+        }
+        if (Number(ingestData.unmappedCount || 0) > 0) {
+          refreshZkTablesFromSqlite().catch(() => {});
+        }
+        toast.success(`Live Bridge: +${insertedCount} new punch${insertedCount === 1 ? '' : 'es'} synced.`);
+      } else if (!silent) {
+        toast.info(
+          totalDups > 0
+            ? `Up to date (${totalDups} duplicate punch${totalDups === 1 ? '' : 'es'} skipped).`
+            : 'No new biometric punches since last sync.'
+        );
+      }
+
+      return {
+        insertedCount,
+        duplicatesSkipped: totalDups,
+        totalReceived: incomingList.length
+      };
+    } catch (err: any) {
+      const errMsg =
+        err?.name === 'AbortError'
+          ? `Python Bridge at ${baseUrl} timed out. Verify zk_bridge.py is running.`
+          : err?.message || `Unable to reach Python Bridge at ${baseUrl}`;
+      setLiveBridgeError(errMsg);
+      if (!silent) toast.error(errMsg);
+      return { insertedCount: 0, duplicatesSkipped: 0, totalReceived: 0, error: errMsg };
+    } finally {
+      setLiveBridgeIsSyncing(false);
+      bridgeSyncInFlightRef.current = false;
+    }
+  }, [DEFAULT_BRIDGE_DEVICES, computePunchesDigest, normalizeValidBridgeUrl, refreshZkTablesFromSqlite]);
+
+  const startLiveBridgeSync = useCallback(async () => {
+    setLiveBridgeRunningState(true);
+    localStorage.setItem('hris_zk_bridge_running', 'true');
+    try {
+      await authFetch('/api/zk/bridge/state', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ autoEnabled: true })
+      });
+    } catch {}
+    await syncLiveBridgeNow(true);
+  }, [syncLiveBridgeNow]);
+
+  const stopLiveBridgeSync = useCallback(async () => {
+    setLiveBridgeRunningState(false);
+    localStorage.setItem('hris_zk_bridge_running', 'false');
+    try {
+      await authFetch('/api/zk/bridge/state', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ autoEnabled: false })
+      });
+    } catch {}
+  }, []);
+
+  // Live background polling interval when Live Sync is active and interval > 0
+  useEffect(() => {
+    if (!user || !liveBridgeRunning || liveBridgeIntervalSec <= 0) return;
+    const ms = Math.max(5, liveBridgeIntervalSec) * 1000;
+    const timer = window.setInterval(() => {
+      syncLiveBridgeNow(true).catch(() => {});
+    }, ms);
+    return () => window.clearInterval(timer);
+  }, [user, liveBridgeRunning, liveBridgeIntervalSec, syncLiveBridgeNow]);
 
   // Auto-resolve pending unmapped punches ONLY against Active Employees in Directory
   useEffect(() => {
@@ -2372,7 +2828,10 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         }
 
         if (newPunches.length > 0) {
-          await saveLocalTable('punches', newPunches);
+          const autoPunchRes = await saveLocalTableDetailed('punches', newPunches);
+          if (!autoPunchRes.success) {
+            return;
+          }
           setPunchesState(prev => {
             const pMap = new Map(prev.map(x => [x.id, x]));
             newPunches.forEach(p => pMap.set(p.id, p));
@@ -2383,7 +2842,10 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
         }
 
         if (resolvedUnmapped.length > 0) {
-          await saveLocalTable('zk_unmapped_punches', resolvedUnmapped);
+          const autoUnmappedRes = await saveLocalTableDetailed('zk_unmapped_punches', resolvedUnmapped);
+          if (!autoUnmappedRes.success) {
+            return;
+          }
         }
 
         setZkUnmappedPunchesState(prev => {
@@ -2401,9 +2863,17 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   }, [isAdmin, employees, zkUserMappings, zkUnmappedPunches, punches, computePunchesDigest]);
 
   const clearZkSyncLogs = useCallback(async () => {
+    const res = await purgeLocalTableDetailed('zk_sync_logs');
+    if (!res.ok) {
+      if (res.readOnlyProtected) {
+        toast.warning(res.error || 'Sync logs are protected by Read-Only Punch Connector.');
+      } else {
+        toast.error(res.error || 'Failed to clear sync logs');
+      }
+      return;
+    }
     setZkSyncLogsState([]);
     saveCache('zk_sync_logs', []);
-    await purgeLocalTable('zk_sync_logs').catch(() => {});
     toast.success('Sync logs cleared from SQLite');
   }, []);
 
@@ -2678,6 +3148,23 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
     resolveUnmappedPunches,
     clearZkSyncLogs,
     refreshZkTablesFromSqlite,
+    liveBridgeUrl,
+    liveBridgeIntervalSec,
+    liveBridgeRunning,
+    liveBridgeIsSyncing,
+    liveBridgeLastSyncedId,
+    liveBridgeSessionSyncedCount,
+    liveBridgeTotalSyncedCount,
+    liveBridgeDevices,
+    liveBridgeLastCheckAt,
+    liveBridgeLastSyncAt,
+    liveBridgeError,
+    setLiveBridgeUrl,
+    setLiveBridgeIntervalSec,
+    startLiveBridgeSync,
+    stopLiveBridgeSync,
+    syncLiveBridgeNow,
+    refreshBridgeDeviceStatus,
     fieldRecords: scopedFieldRecords,
     fieldMusterFileName,
     fieldImportType,

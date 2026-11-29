@@ -29,6 +29,14 @@ import {
   getPunchLogsHealthMeta
 } from './punchLogsDb.js';
 import {
+  assertPunchLogWriteAllowed,
+  getReadOnlyPunchConnectorStats,
+  isPunchLogsWriteProtected,
+  readOnlyPunchConnector,
+  ReadOnlyPunchConnectorError,
+  withReadOnlyPunchConnection
+} from './readOnlyPunchConnector.js';
+import {
   syncHolidaysMasterTableInDb,
   validateIncomingPunchesAgainstDb,
   validateForceAttendanceAgainstDb,
@@ -1022,7 +1030,20 @@ localRouter.post('/data/:table', async (req, res) => {
   }
 
   const isPunchDbTable = PUNCH_DB_TABLES.has(table);
-  const needsPunchDb = isPunchDbTable || sqlTable === 'force_attendance';
+  if (isPunchDbTable && isPunchLogsWriteProtected()) {
+    try {
+      assertPunchLogWriteAllowed('UPSERT', table, authUser?.email || 'User');
+    } catch (err: any) {
+      return res.status(403).json({
+        success: false,
+        readOnlyProtected: true,
+        code: err?.code || 'PUNCH_LOGS_READ_ONLY',
+        error: err?.message || `Read-Only Punch Connector blocked write to ${table}.`
+      });
+    }
+  }
+
+  const needsPunchDb = isPunchDbTable;
 
   const runWrite = async () => {
     try {
@@ -1682,20 +1703,22 @@ localRouter.post('/data/:table', async (req, res) => {
     } else if (sqlTable === 'force_attendance') {
       const acceptedForceItems: any[] = [];
       const blockedForceConflicts: any[] = [];
-      for (const item of items) {
-        if (!item.id) continue;
-        const faCheck = validateForceAttendanceAgainstDb(db, item, punchDb!);
-        if (!faCheck.allowed) {
-          blockedForceConflicts.push({
-            employeeId: item.employeeId,
-            date: item.date,
-            holidayName: faCheck.holidayName,
-            message: faCheck.warning,
-          });
-          continue;
+      await withReadOnlyPunchConnection((roPunchDb) => {
+        for (const item of items) {
+          if (!item.id) continue;
+          const faCheck = validateForceAttendanceAgainstDb(db, item, roPunchDb);
+          if (!faCheck.allowed) {
+            blockedForceConflicts.push({
+              employeeId: item.employeeId,
+              date: item.date,
+              holidayName: faCheck.holidayName,
+              message: faCheck.warning,
+            });
+            continue;
+          }
+          acceptedForceItems.push(item);
         }
-        acceptedForceItems.push(item);
-      }
+      });
       itemsToVerify = acceptedForceItems;
       if (blockedForceConflicts.length > 0) {
         holidayValidationMeta = {
@@ -1978,6 +2001,18 @@ localRouter.post('/data/:table/delete', async (req, res) => {
   }
 
   const isPunchDbTable = PUNCH_DB_TABLES.has(table);
+  if (isPunchDbTable && isPunchLogsWriteProtected()) {
+    try {
+      assertPunchLogWriteAllowed('DELETE', table, authUser?.email || 'User');
+    } catch (err: any) {
+      return res.status(403).json({
+        success: false,
+        readOnlyProtected: true,
+        code: err?.code || 'PUNCH_LOGS_READ_ONLY',
+        error: err?.message || `Read-Only Punch Connector blocked deletion from ${table}.`
+      });
+    }
+  }
 
   const runDelete = async () => {
     try {
@@ -2424,6 +2459,7 @@ localRouter.get('/system-health', async (req, res) => {
       punchesCount: dbMetrics.punchesCount,
       biometricCollectorMode: zkPollingState.readOnlyMode ? 'READ_ONLY' : 'READ_WRITE',
       readOnlyCollector: zkPollingState.readOnlyMode,
+      readOnlyConnector: getReadOnlyPunchConnectorStats(),
       lastPunchTimestamp: dbMetrics.lastPunchTimestamp,
       lastPunchSyncAgeMinutes: lastPunchAgeMinutes,
       payrollRunCount: dbMetrics.payrollRunCount,
@@ -2449,6 +2485,26 @@ localRouter.get('/system-health', async (req, res) => {
   } catch (err: any) {
     recordSystemError('systemHealth', err);
     res.status(500).json({ success: false, error: err.message });
+  }
+});
+
+// 5h. Read-Only Punch Connector Status & Integrity Metrics
+localRouter.get('/punch-connector/status', async (_req, res) => {
+  try {
+    const digest = await readOnlyPunchConnector.getPunchDigestSnapshot();
+    const stats = getReadOnlyPunchConnectorStats();
+    return res.json({
+      success: true,
+      ...stats,
+      punchCount: digest.punchCount,
+      syncLogCount: digest.syncLogCount,
+      unmappedCount: digest.unmappedCount,
+      latestPunchDatetime: digest.latestPunchDatetime,
+      checkedAt: new Date().toISOString()
+    });
+  } catch (err: any) {
+    const status = err instanceof ReadOnlyPunchConnectorError ? err.statusCode : 500;
+    return res.status(status).json({ success: false, error: err.message });
   }
 });
 
@@ -3121,6 +3177,18 @@ localRouter.post('/data/:table/purge', async (req, res) => {
   if (!sqlTable) return res.status(400).json({ error: 'Invalid table' });
 
   const isPunchDbTable = PUNCH_DB_TABLES.has(table);
+  if (isPunchDbTable && isPunchLogsWriteProtected()) {
+    try {
+      assertPunchLogWriteAllowed('PURGE', table, authUser?.email || 'User');
+    } catch (err: any) {
+      return res.status(403).json({
+        success: false,
+        readOnlyProtected: true,
+        code: err?.code || 'PUNCH_LOGS_READ_ONLY',
+        error: err?.message || `Read-Only Punch Connector blocked purge of ${table}.`
+      });
+    }
+  }
   const runPurge = async () => {
     try {
       const db = await getSqliteDb();
@@ -3444,6 +3512,19 @@ localRouter.post('/import-excel', async (req, res) => {
   }
   if (type === 'shift_assignments' && !isSuperAdminUser(authUser) && !authUser?.permissions?.canManageShifts) {
     return res.status(403).json({ success: false, error: 'Access Denied: Missing Shift Management permission.' });
+  }
+
+  if (type === 'punches' && isPunchLogsWriteProtected()) {
+    try {
+      assertPunchLogWriteAllowed('IMPORT', 'punch_logs', authUser?.email || 'User');
+    } catch (err: any) {
+      return res.status(403).json({
+        success: false,
+        readOnlyProtected: true,
+        code: err?.code || 'PUNCH_LOGS_READ_ONLY',
+        error: err?.message || 'Read-Only Punch Connector blocked punch import.'
+      });
+    }
   }
 
   const runImport = async () => {

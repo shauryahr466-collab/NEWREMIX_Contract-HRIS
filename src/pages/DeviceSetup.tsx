@@ -23,10 +23,12 @@ import {
   FileUp,
   Save,
   Printer,
-  RotateCw
+  RotateCw,
+  Activity
 } from 'lucide-react';
 import { toast } from 'sonner';
 import { authFetch } from '../lib/authSession';
+import { LiveBioSyncModal } from '../components/LiveBioSyncModal';
 
 const SCHEDULE_PRESETS = [5, 10, 15, 30, 60];
 const BS_MONTHS = [
@@ -95,7 +97,8 @@ export const DeviceSetup: React.FC = () => {
     resolveUnmappedPunches,
     unmapZkUser,
     clearZkSyncLogs,
-    isAdmin
+    isAdmin,
+    liveBridgeRunning
   } = useAppStore();
 
   const initialBs = useMemo(() => {
@@ -145,6 +148,7 @@ export const DeviceSetup: React.FC = () => {
 
   // Modal & Diagnostic States
   const [isDeviceModalOpen, setIsDeviceModalOpen] = useState(false);
+  const [isLiveBridgeOpen, setIsLiveBridgeOpen] = useState(false);
   const [editingDevice, setEditingDevice] = useState<ZkDevice | null>(null);
   const [isTestingId, setIsTestingId] = useState<string | null>(null);
   const [diagnosticDevice, setDiagnosticDevice] = useState<ZkDevice | null>(null);
@@ -791,6 +795,20 @@ export const DeviceSetup: React.FC = () => {
           >
             <RotateCw className={`w-3.5 h-3.5 ${isFullReading ? 'animate-spin' : ''}`} />
             {isFullReading ? 'Reading Full...' : 'Full Read'}
+          </button>
+
+          <button
+            type="button"
+            onClick={() => setIsLiveBridgeOpen(true)}
+            className={`px-3.5 py-2 rounded-lg font-semibold text-xs flex items-center gap-1.5 transition-colors whitespace-nowrap shrink-0 cursor-pointer border ${
+              liveBridgeRunning
+                ? 'bg-emerald-50 dark:bg-emerald-950/40 text-emerald-700 dark:text-emerald-300 border-emerald-200 dark:border-emerald-800 hover:bg-emerald-100'
+                : 'bg-white dark:bg-slate-800 hover:bg-slate-50 dark:hover:bg-slate-700 text-slate-700 dark:text-slate-200 border-slate-200 dark:border-slate-700'
+            }`}
+            title="Live Incremental Biometric Sync via local Python Bridge"
+          >
+            <Activity className={`w-3.5 h-3.5 ${liveBridgeRunning ? 'text-emerald-600 animate-pulse' : ''}`} />
+            Live Bio Sync
           </button>
 
           {isAdmin && (
@@ -1903,6 +1921,11 @@ export const DeviceSetup: React.FC = () => {
           </div>
         </div>
       )}
+
+      <LiveBioSyncModal
+        isOpen={isLiveBridgeOpen}
+        onClose={() => setIsLiveBridgeOpen(false)}
+      />
     </div>
   );
 };

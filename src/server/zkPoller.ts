@@ -2966,7 +2966,7 @@ export async function getAttendanceLogsForExportFromSqlite(options: {
   );
 }
 
-const DEFAULT_BRIDGE_URL = 'http://localhost:8000';
+const DEFAULT_BRIDGE_URL = 'http://localhost:3000';
 const ALLOWED_BRIDGE_INTERVALS = new Set([0, 5, 10, 30]);
 
 export function validateSafeBridgeUrl(rawUrl: unknown): string {
@@ -2988,7 +2988,7 @@ function ensureZkBridgeStateTable(db: any) {
     CREATE TABLE IF NOT EXISTS zk_bridge_state (
       id TEXT PRIMARY KEY,
       last_synced_id INTEGER NOT NULL DEFAULT 0,
-      bridge_url TEXT NOT NULL DEFAULT 'http://localhost:8000',
+      bridge_url TEXT NOT NULL DEFAULT 'http://localhost:3000',
       poll_interval_sec INTEGER NOT NULL DEFAULT 10,
       auto_enabled INTEGER NOT NULL DEFAULT 0,
       updated_at TEXT

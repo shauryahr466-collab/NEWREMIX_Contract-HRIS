@@ -840,7 +840,7 @@ export function SettingsPage() {
                     </label>
                     <Input
                       type="url"
-                      placeholder="http://localhost:8000"
+                      placeholder="http://localhost:3000"
                       value={localSettings.zkBridgeUrl ?? liveBridgeUrl}
                       onChange={(e) => setLocalSettings({ ...localSettings, zkBridgeUrl: e.target.value })}
                       className="font-mono text-xs"

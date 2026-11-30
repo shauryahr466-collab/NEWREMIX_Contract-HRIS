@@ -2476,8 +2476,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       return merged;
     } catch (e: any) {
       const msg = e?.name === 'AbortError'
-        ? `Bridge timed out at ${baseUrl}. Ensure zk_bridge.py is running.`
-        : `Bridge unreachable at ${baseUrl}. Start zk_bridge.py on localhost:8000.`;
+        ? `Bridge timed out at ${baseUrl}. Ensure zk_bridge.py is running on localhost:3000 (Caddy upstream).`
+        : `Bridge unreachable at ${baseUrl}. Start zk_bridge.py on localhost:3000.`;
       setLiveBridgeError(msg);
       return liveBridgeDevices;
     }

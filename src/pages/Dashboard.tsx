@@ -14,6 +14,7 @@ import {
 import { Link, useNavigate } from 'react-router-dom';
 import { DepartmentInsights } from '../components/DepartmentInsights';
 import { BiometricHealth } from '../components/BiometricHealth';
+import { SyncHealthWidget } from '../components/SyncHealthWidget';
 import { DashboardSummary } from '../components/DashboardSummary';
 import { PageHeader, Card, KPICard, Button, Badge } from '../components/ui';
 import { getNepaliDate } from '../utils/dateHelper';
@@ -26,7 +27,8 @@ type WidgetKey =
   | 'departmentBreakdown'
   | 'biometricHealth'
   | 'recentActivity'
-  | 'auditFlags';
+  | 'auditFlags'
+  | 'syncHealth';
 
 const WIDGET_LABELS: Array<{ key: WidgetKey; label: string; description: string }> = [
   { key: 'dashboardSummary', label: 'Executive Workforce Summary', description: "Today's Present, Pending Leave Requests, Late Arrivals, and approval queues" },
@@ -35,6 +37,7 @@ const WIDGET_LABELS: Array<{ key: WidgetKey; label: string; description: string 
   { key: 'staffDistribution', label: 'Daily Staff Distribution', description: 'Present vs Absent vs Approved Leave donut chart' },
   { key: 'departmentBreakdown', label: 'Department Attendance Breakdown', description: 'Live department-wise headcount and attendance rate' },
   { key: 'biometricHealth', label: 'Biometric Terminal Health', description: 'ZKTeco terminal polling and connection status' },
+  { key: 'syncHealth', label: 'Sync Health & Devices', description: 'Live connectivity, latency sparkline, and attendance logs export' },
   { key: 'recentActivity', label: 'Recent OT & Leave Activity', description: 'Latest overtime and SBL leave workflow updates' },
   { key: 'auditFlags', label: 'Audit Exception Flags', description: 'Single punch failures and missing punch alerts' },
 ];
@@ -46,6 +49,7 @@ const DEFAULT_WIDGET_VISIBILITY: Record<WidgetKey, boolean> = {
   staffDistribution: true,
   departmentBreakdown: true,
   biometricHealth: true,
+  syncHealth: true,
   recentActivity: true,
   auditFlags: true,
 };
@@ -518,6 +522,7 @@ export function Dashboard() {
           )}
 
           {widgets.biometricHealth && <BiometricHealth />}
+          {widgets.syncHealth && <SyncHealthWidget />}
 
           {(widgets.recentActivity || (widgets.auditFlags && auditSummary.total > 0)) && (
             <div className="grid grid-cols-1 lg:grid-cols-2 gap-6">

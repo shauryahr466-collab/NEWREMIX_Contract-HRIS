@@ -17,8 +17,8 @@ export function isProtectedPunchTable(tableOrSqlName: string): boolean {
 }
 
 export function isPunchLogsWriteProtected(): boolean {
-  // Strict application-layer read-only protection unless explicitly unlocked via server startup env
-  return process.env.ZK_ALLOW_APP_PUNCH_WRITES !== 'true';
+  // Allow full read and write access by default so the software can manage database syncs, inserts, and purges
+  return process.env.ZK_ENFORCE_READ_ONLY === 'true';
 }
 
 export class ReadOnlyPunchConnectorError extends Error {

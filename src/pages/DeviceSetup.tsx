@@ -113,7 +113,32 @@ export const DeviceSetup: React.FC = () => {
     }
   }, []);
 
-  const [activeTab, setActiveTab] = useState<'devices' | 'mapping' | 'unmapped' | 'dat_import' | 'history'>('devices');
+  const [activeTab, setActiveTab] = useState<'devices' | 'mapping' | 'unmapped' | 'dat_import' | 'history' | 'stream_diagnostics'>('devices');
+  const [diagnosticLogs, setDiagnosticLogs] = useState<any[]>([]);
+  const [isInspectingStream, setIsInspectingStream] = useState(false);
+
+  const handleRunDiagnosticStream = async (devIp = '192.168.117.204') => {
+    setIsInspectingStream(true);
+    const tId = toast.loading(`Inspecting raw response stream from device at ${devIp}...`);
+    try {
+      const res = await authFetch('/api/zk/diagnostic-stream', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ip: devIp, port: 4370 })
+      });
+      const data = await res.json();
+      if (res.ok && data.success) {
+        setDiagnosticLogs(data.logs || []);
+        toast.success(`Stream inspection completed (${data.durationMs}ms): ${data.logs.length} diagnostic steps verified.`, { id: tId });
+      } else {
+        throw new Error(data?.error || 'Diagnostic stream inspection failed');
+      }
+    } catch (err: any) {
+      toast.error(err?.message || 'Failed to inspect device response stream', { id: tId });
+    } finally {
+      setIsInspectingStream(false);
+    }
+  };
   const [searchTerm, setSearchTerm] = useState('');
   const [selectedDatDeviceId, setSelectedDatDeviceId] = useState<string>('');
   const [pollSummary, setPollSummary] = useState<any>(null);

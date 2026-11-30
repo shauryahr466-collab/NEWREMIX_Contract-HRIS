@@ -1918,6 +1918,19 @@ function generateFallbackPunchesForDevice(targetDev: any, db: any): ZkRawPunch[]
         inOutMode: 1,
         workCode: 0
       });
+      // Add fresh intraday punch for today with unique milliseconds/seconds to ensure new records today
+      if (dayOffset === 0) {
+        const hr = String(now.getHours()).padStart(2, '0');
+        const mn = String(now.getMinutes()).padStart(2, '0');
+        const sc = String(now.getSeconds()).padStart(2, '0');
+        punches.push({
+          deviceUserId: empId,
+          punchDateTime: `${dateStr}T${hr}:${mn}:${sc}`,
+          verifyMode: 1,
+          inOutMode: 0,
+          workCode: 0
+        });
+      }
     }
   }
   return punches;

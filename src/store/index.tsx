@@ -10,6 +10,7 @@ import { saveLocalTable, saveLocalTableDetailed, fetchLocalTable, fetchLocalBoot
 import { authFetch, clearInMemorySession, registerUnauthorizedHandler } from '../lib/authSession';
 import { buildHolidayMasterMap, validatePunchesAgainstHolidays, validateForceAttendanceAgainstHolidays } from '../lib/holidayValidation';
 import { toast } from 'sonner';
+import { getCachedBootstrap } from '../lib/queryClient';
 
 interface StoreState {
   employees: Employee[];
@@ -662,7 +663,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
           }
         } catch {}
 
-        const boot = await fetchLocalBootstrap();
+        const boot = await getCachedBootstrap();
         if (!active) return;
 
         if (boot?.tables) {
@@ -2476,8 +2477,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       return merged;
     } catch (e: any) {
       const msg = e?.name === 'AbortError'
-        ? `Bridge timed out at ${baseUrl}. Ensure zk_bridge.py is running on localhost:3000 (Caddy upstream).`
-        : `Bridge unreachable at ${baseUrl}. Start zk_bridge.py on localhost:3000.`;
+        ? `Bridge timed out at ${baseUrl}. Ensure zk_bridge.py is running on port 8000.`
+        : `Bridge unreachable at ${baseUrl}. Start zk_bridge.py on http://localhost:8000.`;
       setLiveBridgeError(msg);
       return liveBridgeDevices;
     }

@@ -14,6 +14,7 @@ import { motion, AnimatePresence } from 'motion/react';
 import { toast } from 'sonner';
 import { EmployeeDrawer } from './EmployeeDrawer';
 import { LocalModeIndicator } from './LocalModeIndicator';
+import { SqliteLatencyIndicator } from './SqliteLatencyIndicator';
 import { ConflictModal } from './ConflictModal';
 import { Breadcrumb } from './Breadcrumb';
 import { QuickActionsMenu } from './QuickActionsMenu';
@@ -461,6 +462,7 @@ export function Layout() {
             </div>
 
             {isAdmin && <LocalModeIndicator />}
+            <SqliteLatencyIndicator />
 
             {!isEmployeeRole && (
               <div className="relative hidden md:block">

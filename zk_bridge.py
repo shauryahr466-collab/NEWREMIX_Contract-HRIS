@@ -31,7 +31,7 @@ from zk import ZK
 DB_PATH = os.environ.get("ZK_BRIDGE_DB_PATH", "zk_attendance.db")
 POLL_INTERVAL_SECONDS = int(os.environ.get("ZK_BRIDGE_POLL_SECONDS", "10"))
 BRIDGE_HOST = os.environ.get("ZK_BRIDGE_HOST", "0.0.0.0")
-BRIDGE_PORT = int(os.environ.get("ZK_BRIDGE_PORT", "3000"))
+BRIDGE_PORT = int(os.environ.get("ZK_BRIDGE_PORT", "8000"))
 
 DEVICES: List[Dict[str, Any]] = [
     {

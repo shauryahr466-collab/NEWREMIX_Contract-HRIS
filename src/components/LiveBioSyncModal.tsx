@@ -253,7 +253,7 @@ export const LiveBioSyncModal: React.FC<LiveBioSyncModalProps> = ({ isOpen, onCl
                   type="url"
                   value={urlDraft}
                   onChange={(e) => setUrlDraft(e.target.value)}
-                  placeholder="http://localhost:3000"
+                  placeholder="http://localhost:8000"
                   className="flex-1 h-9 px-3 rounded-lg border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 text-xs font-mono text-slate-800 dark:text-slate-100 focus:outline-none focus:ring-2 focus:ring-indigo-500/20 focus:border-indigo-500"
                 />
                 <button

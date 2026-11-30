@@ -1,16 +1,54 @@
-import { QueryClient } from '@tanstack/react-query';
 import { fetchLocalTable, fetchLocalBootstrap, fetchLocalPollDigest, fetchSystemHealth } from './localClient';
+import React from 'react';
 
-export const queryClient = new QueryClient({
-  defaultOptions: {
-    queries: {
-      staleTime: 5 * 60 * 1000, // 5 minutes memory cache freshness
-      gcTime: 30 * 60 * 1000,   // 30 minutes garbage collection
-      refetchOnWindowFocus: false,
-      retry: 1,
-    },
-  },
-});
+interface CacheEntry<T = any> {
+  data: T;
+  timestamp: number;
+  staleTime: number;
+}
+
+class SimpleQueryClient {
+  private cache = new Map<string, CacheEntry>();
+
+  async ensureQueryData<T>(options: { queryKey: any[]; queryFn: () => Promise<T>; staleTime?: number }): Promise<T> {
+    const key = JSON.stringify(options.queryKey);
+    const now = Date.now();
+    const entry = this.cache.get(key);
+    const staleTime = options.staleTime ?? 5 * 60 * 1000;
+
+    if (entry && (now - entry.timestamp) < staleTime) {
+      return entry.data;
+    }
+
+    try {
+      const data = await options.queryFn();
+      this.cache.set(key, { data, timestamp: now, staleTime });
+      return data;
+    } catch (err) {
+      if (entry) return entry.data;
+      throw err;
+    }
+  }
+
+  invalidateQueries(filters: { queryKey: any[] }) {
+    const prefix = JSON.stringify(filters.queryKey).slice(0, -1);
+    for (const key of this.cache.keys()) {
+      if (key.startsWith(prefix)) {
+        this.cache.delete(key);
+      }
+    }
+  }
+
+  clear() {
+    this.cache.clear();
+  }
+}
+
+export const queryClient = new SimpleQueryClient();
+
+export function QueryClientProvider({ children }: { children: React.ReactNode; client?: any }) {
+  return React.createElement(React.Fragment, null, children);
+}
 
 export async function getCachedTable<T>(table: string, params?: any): Promise<T[]> {
   const queryKey = ['local_table', table, params || {}];
@@ -33,7 +71,7 @@ export async function getCachedPollDigest() {
   return queryClient.ensureQueryData({
     queryKey: ['local_poll_digest'],
     queryFn: () => fetchLocalPollDigest(),
-    staleTime: 15 * 1000, // 15s for live digest
+    staleTime: 15 * 1000,
   });
 }
 

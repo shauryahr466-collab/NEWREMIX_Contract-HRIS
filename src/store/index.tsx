@@ -313,7 +313,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const [isOtpVerified, setIsOtpVerifiedState] = useState<boolean>(true);
   const hasAttemptedZkDeviceSeed = React.useRef(false);
 
-  const DEFAULT_BRIDGE_URL = 'http://localhost:8000';
+  const DEFAULT_BRIDGE_URL = typeof window !== 'undefined' ? window.location.origin : 'http://localhost:3000';
   const DEFAULT_BRIDGE_DEVICES: LiveBridgeDeviceStatus[] = useMemo(() => ([
     { device_name: 'Time Office 2', sn: 'BRC7233360063', device_ip: '192.168.117.204', port: 4370, model: 'MB2000/ID', status: 'Offline', online: false, last_punch_timestamp: null, last_sync_time: null, total_punches: 0 },
     { device_name: 'Time Office 1', sn: 'BRC7233360027', device_ip: '192.168.117.201', port: 4370, model: 'MB2000/ID', status: 'Offline', online: false, last_punch_timestamp: null, last_sync_time: null, total_punches: 0 },

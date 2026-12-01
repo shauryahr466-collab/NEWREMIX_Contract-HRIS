@@ -6,8 +6,15 @@ import zlib from 'zlib';
 import { exec } from 'child_process';
 import dotenv from 'dotenv';
 import { localRouter } from './src/server/localApi.js';
-import { getSqliteDb, getSqliteDbPath } from './src/server/sqliteDb.js';
+import { getSqliteDb, getSqliteDbPath, saveSqliteDb } from './src/server/sqliteDb.js';
 import { ReadOnlyPunchConnectorError, withReadOnlyPunchConnection } from './src/server/readOnlyPunchConnector.js';
+import {
+  ensureBiometricSchema,
+  createBiometricImportHandler,
+  createBiometricDeviceStatusHandler,
+  readBiometricDeviceStatus,
+  readBiometricPunches
+} from './src/server/biometricSqljs.js';
 import {
   zkPollingState,
   getZkPollingSummaryFromSqlite,
@@ -1021,6 +1028,53 @@ async function startServer() {
     res.send('OK');
   });
 
+  // =========================================================================
+  // Biometric Bridge v2.0 Ingestion Endpoints
+  // =========================================================================
+  const bridgeSharedToken = process.env.BRIDGE_SHARED_TOKEN || 'REPLACE_WITH_A_LONG_RANDOM_SECRET';
+
+  app.post(
+    '/api/biometric/import',
+    express.json({ limit: '2mb' }),
+    async (req, res) => {
+      const db = await getSqliteDb();
+      const handler = createBiometricImportHandler({
+        db,
+        persistDatabase: () => saveSqliteDb(),
+        sharedToken: bridgeSharedToken
+      });
+      return handler(req, res);
+    }
+  );
+
+  app.post(
+    '/api/biometric/device-status',
+    express.json({ limit: '2mb' }),
+    async (req, res) => {
+      const db = await getSqliteDb();
+      const handler = createBiometricDeviceStatusHandler({
+        db,
+        persistDatabase: () => saveSqliteDb(),
+        sharedToken: bridgeSharedToken
+      });
+      return handler(req, res);
+    }
+  );
+
+  app.get('/api/biometric/devices', requireAuth, requireDeviceAccess, async (_req, res) => {
+    const db = await getSqliteDb();
+    const devices = readBiometricDeviceStatus(db);
+    return res.json({ success: true, devices });
+  });
+
+  app.get('/api/biometric/punches', requireAuth, requireDeviceAccess, async (req, res) => {
+    const db = await getSqliteDb();
+    const afterId = Number(req.query.after_id || 0);
+    const limit = Number(req.query.limit || 1000);
+    const records = readBiometricPunches(db, afterId, limit);
+    return res.json({ success: true, records });
+  });
+
   app.post('/api/zk/agent/sync', async (req, res) => {
     const startTime = Date.now();
     try {
@@ -1087,20 +1141,59 @@ async function startServer() {
     }
   });
 
-  // Background ZKT Loop: Polls enabled LAN biometric devices on schedule (read-only toward hardware terminals)
-  setInterval(async () => {
-    try {
-      if (zkPollingState.readOnlyMode) {
-        if (!zkPollingState.enabled) return;
-        await detectExternalPunchChangesReadOnly();
-      } else {
-        if (!zkPollingState.enabled) return;
-        await pollAllZkDevicesToSqlite({ dueOnly: true, mode: 'Scheduled Auto-Poll' });
+  const startBackgroundSchedulers = () => {
+    // Background ZKT Loop: Polls enabled LAN biometric devices on schedule (read-only toward hardware terminals)
+    setInterval(async () => {
+      try {
+        if (zkPollingState.readOnlyMode) {
+          if (!zkPollingState.enabled) return;
+          await detectExternalPunchChangesReadOnly();
+        } else {
+          if (!zkPollingState.enabled) return;
+          await pollAllZkDevicesToSqlite({ dueOnly: true, mode: 'Scheduled Auto-Poll' });
+        }
+      } catch {
+        // silent catch
       }
-    } catch {
-      // silent catch
-    }
-  }, 15 * 1000);
+    }, 15 * 1000);
+
+    // Lightweight system-data & holiday master check after port 3000 is open and serving
+    setTimeout(async () => {
+      await loadZkSchedulerConfigFromSqlite().catch((e) => console.warn('[ZKPoller] Scheduler load note:', e));
+      try {
+        const db = await getSqliteDb();
+        const devCheck = db.exec('SELECT id, data FROM zk_devices');
+        let needsFleetSync = devCheck.length === 0 || devCheck[0].values.length === 0;
+        if (!needsFleetSync) {
+          for (const r of devCheck[0].values) {
+            const id = String(r[0] || '');
+            const dataStr = String(r[1] || '');
+            if (
+              id === 'dev_office_192_168_13_7' ||
+              dataStr.includes('"deviceCapacityLogs":50049') ||
+              dataStr.includes('"deviceCapacityLogs":32870') ||
+              dataStr.includes('"deviceCapacityLogs":67961')
+            ) {
+              needsFleetSync = true;
+              break;
+            }
+          }
+        }
+        if (needsFleetSync) {
+          await replaceWithVerifiedZkFleetInSqlite();
+        } else {
+          await normalizeDefaultFleetNamesAndDirectionsInSqlite().catch(() => 0);
+        }
+      } catch (e) {
+        console.warn('[ZKPoller] Initial fleet sync note:', e);
+      }
+      if (!zkPollingState.readOnlyMode) {
+        syncHolidaysMasterTableWithLock().catch((e) => console.warn('[HolidayService] Initial sync note:', e));
+      } else {
+        detectExternalPunchChangesReadOnly().catch((e) => console.warn('[ZKPoller] Initial read-only snapshot note:', e));
+      }
+    }, 2000);
+  };
 
   // =========================================================================
   // Public Holiday Master Validation & Punch Overlap Prevention Service
@@ -1149,44 +1242,6 @@ async function startServer() {
     }
   });
 
-  // Initial system-data & holiday master synchronization once server starts
-  setTimeout(async () => {
-    await loadZkSchedulerConfigFromSqlite().catch((e) => console.warn('[ZKPoller] Scheduler load note:', e));
-    try {
-      const db = await getSqliteDb();
-      const devCheck = db.exec('SELECT id, data FROM zk_devices');
-      let needsFleetSync = devCheck.length === 0 || devCheck[0].values.length === 0;
-      if (!needsFleetSync) {
-        for (const r of devCheck[0].values) {
-          const id = String(r[0] || '');
-          const dataStr = String(r[1] || '');
-          if (
-            id === 'dev_office_192_168_13_7' ||
-            dataStr.includes('"deviceCapacityLogs":50049') ||
-            dataStr.includes('"deviceCapacityLogs":32870') ||
-            dataStr.includes('"deviceCapacityLogs":67961')
-          ) {
-            needsFleetSync = true;
-            break;
-          }
-        }
-      }
-      if (needsFleetSync) {
-        await replaceWithVerifiedZkFleetInSqlite();
-      } else {
-        await normalizeDefaultFleetNamesAndDirectionsInSqlite().catch(() => 0);
-      }
-    } catch (e) {
-      console.warn('[ZKPoller] Initial fleet sync note:', e);
-    }
-    if (!zkPollingState.readOnlyMode) {
-      syncHolidaysMasterTableWithLock().catch((e) => console.warn('[HolidayService] Initial sync note:', e));
-      reconcileSystemDataInSqlite().catch((e) => console.warn('[ZKPoller] Initial reconciliation note:', e));
-    } else {
-      detectExternalPunchChangesReadOnly().catch((e) => console.warn('[ZKPoller] Initial read-only snapshot note:', e));
-    }
-  }, 1500);
-
   // Vite middleware for development vs static build serving (optimized for Caddy reverse proxy)
   const distPath = path.join(process.cwd(), 'dist');
   const isBundledServer = String(process.argv[1] || '').endsWith('server.cjs');
@@ -1195,7 +1250,6 @@ async function startServer() {
     fs.existsSync(path.join(distPath, 'index.html'));
 
   if (isProduction) {
-    await getSqliteDb().catch((e) => console.warn('[SQLite] Pre-warm notice:', e));
     app.use('/assets', express.static(path.join(distPath, 'assets'), { maxAge: '7d', immutable: true }));
     app.use(express.static(distPath, { maxAge: '1h' }));
     app.get('*', (_req, res) => {
@@ -1203,30 +1257,25 @@ async function startServer() {
       res.sendFile(path.join(distPath, 'index.html'));
     });
   } else {
-    const [, vite] = await Promise.all([
-      getSqliteDb().catch((e) => console.warn('[SQLite] Pre-warm notice:', e)),
-      createViteServer({
-        server: { middlewareMode: true },
-        appType: 'spa',
-      })
-    ]);
+    const vite = await createViteServer({
+      server: { middlewareMode: true },
+      appType: 'spa',
+    });
     app.use(vite.middlewares);
   }
 
   const onListening = () => {
     console.log(`Server running on http://localhost:${PORT} (SQLite DB: ${getSqliteDbPath()})`);
+    // Pre-warm SQLite and start background schedulers only AFTER port 3000 is open and listening
+    getSqliteDb().catch((e) => console.warn('[SQLite] Pre-warm notice:', e));
+    startBackgroundSchedulers();
     if (process.env.OPEN_BROWSER === 'true' && process.platform === 'win32') {
       exec(`start "" "http://localhost:${PORT}"`, () => {});
     }
   };
 
-  const bindHost = process.env.HOST && process.env.HOST.trim();
-  if (bindHost) {
-    app.listen(PORT, bindHost, onListening);
-  } else {
-    // Dual-stack bind (::) accepts both IPv6 localhost (::1) and IPv4 (127.0.0.1 / LAN) without Windows timeout delays
-    app.listen(PORT, onListening);
-  }
+  const bindHost = process.env.HOST && process.env.HOST.trim() ? process.env.HOST.trim() : '0.0.0.0';
+  app.listen(PORT, bindHost, onListening);
 }
 
 startServer();

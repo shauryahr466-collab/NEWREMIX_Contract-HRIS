@@ -1,0 +1,23 @@
+[
+  {
+    "device_name": "Time Office 2",
+    "sn": "BRC7233360063",
+    "device_ip": "192.168.117.204",
+    "port": 4370,
+    "model": "MB2000/ID"
+  },
+  {
+    "device_name": "Time Office 1",
+    "sn": "BRC7233360027",
+    "device_ip": "192.168.117.201",
+    "port": 4370,
+    "model": "MB2000/ID"
+  },
+  {
+    "device_name": "ISTS Office",
+    "sn": "MFP3241900135",
+    "device_ip": "192.168.13.103",
+    "port": 4370,
+    "model": "MB2000"
+  }
+]

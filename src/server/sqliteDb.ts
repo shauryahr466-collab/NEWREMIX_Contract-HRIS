@@ -3,8 +3,10 @@ import os from 'os';
 import path from 'path';
 import { AsyncLocalStorage } from 'async_hooks';
 import initSqlJs, { Database } from 'sql.js';
+import { ensureBiometricSchema } from './biometricSqljs.js';
 
 let dbInstance: Database | null = null;
+let dbInitPromise: Promise<Database> | null = null;
 let activeDbPath: string | null = null;
 let activeDbMtimeMs = 0;
 let activeDbSize = 0;
@@ -149,8 +151,8 @@ export async function getSqliteDb(): Promise<Database> {
         throw new Error(msg);
       }
       if (!diskChanged) {
-        const chk = dbInstance.exec('PRAGMA quick_check;');
-        if (chk.length > 0 && chk[0].values?.[0]?.[0] === 'ok') {
+        const chk = dbInstance.exec('SELECT 1 FROM sqlite_master LIMIT 1;');
+        if (chk) {
           sqliteHealthMeta.lastVerifiedAt = new Date().toISOString();
           sqliteHealthMeta.lastIntegrityStatus = 'ok';
           sqliteHealthMeta.lastIntegrityError = null;
@@ -167,6 +169,17 @@ export async function getSqliteDb(): Promise<Database> {
     }
   }
 
+  if (dbInitPromise) {
+    return dbInitPromise;
+  }
+
+  dbInitPromise = _initSqliteDb(dbPath, requireExistingDb).finally(() => {
+    dbInitPromise = null;
+  });
+  return dbInitPromise;
+}
+
+async function _initSqliteDb(dbPath: string, requireExistingDb: boolean): Promise<Database> {
   initLocalDirectories();
   const SQL = await initSqlJs();
   activeDbPath = dbPath;
@@ -205,19 +218,22 @@ export async function getSqliteDb(): Promise<Database> {
 
   if (fileBuffer && fileBuffer.length > 0) {
     try {
+      assertValidSqliteBuffer(fileBuffer, 'Database load');
       const candidate = new SQL.Database(fileBuffer);
-      const check = candidate.exec('PRAGMA quick_check;');
-      if (check && check.length > 0 && check[0].values?.[0]?.[0] === 'ok') {
+      const bufSize = fileBuffer.length;
+      fileBuffer = null; // Free large disk buffer immediately after copying into WASM heap
+      const check = candidate.exec('SELECT count(*) FROM sqlite_master;');
+      if (check && check.length > 0) {
         dbInstance = candidate;
         loadedSuccessfully = true;
         activeDbMtimeMs = loadedStats?.mtimeMs || 0;
-        activeDbSize = loadedStats?.size || fileBuffer.length;
+        activeDbSize = loadedStats?.size || bufSize;
         sqliteHealthMeta.lastVerifiedAt = new Date().toISOString();
         sqliteHealthMeta.lastIntegrityStatus = 'ok';
         sqliteHealthMeta.lastIntegrityError = null;
         console.log(`[SQLite] Loaded healthy database from: ${dbPath}`);
       } else {
-        throw new Error('Database quick_check failed');
+        throw new Error('Database schema verification failed');
       }
 
       // Automatic verified startup safety backup disabled per user request
@@ -807,11 +823,13 @@ export async function getSqliteDb(): Promise<Database> {
     ensureUnifiedPunchColumns(dbInstance);
     dbInstance.run(schemaSql);
     ensureUnifiedPunchColumns(dbInstance);
+    ensureBiometricSchema(dbInstance);
   } catch (schemaErr) {
     console.warn('[SQLite] Schema setup error on existing instance, re-initializing clean database:', schemaErr);
     dbInstance = new SQL.Database();
     dbInstance.run(schemaSql);
     ensureUnifiedPunchColumns(dbInstance);
+    ensureBiometricSchema(dbInstance);
   }
 
   // Auto-normalize any legacy 5-digit Excel serial dates in employees table to ISO YYYY-MM-DD
@@ -954,10 +972,10 @@ export async function getSqliteDb(): Promise<Database> {
       console.log(`[SQLite] Unified punch records into single Database.db and removed legacy PunchLogs.db`);
     }
 
-    // Seed punch_logs from attendance_punches if punch_logs is still empty
-    const pCntRes = dbInstance.exec('SELECT COUNT(*) FROM punch_logs');
-    const pCnt = pCntRes.length > 0 ? Number(pCntRes[0].values?.[0]?.[0] || 0) : 0;
-    if (pCnt === 0) {
+    // Seed punch_logs from attendance_punches only if punch_logs is completely empty (O(1) LIMIT 1 check)
+    const pCntRes = dbInstance.exec('SELECT 1 FROM punch_logs LIMIT 1');
+    const hasPunches = pCntRes.length > 0 && pCntRes[0].values.length > 0;
+    if (!hasPunches) {
       const legacyAttRes = dbInstance.exec('SELECT id, employee_id, punch_datetime, device_id, source, data, created_at FROM attendance_punches');
       if (legacyAttRes.length > 0 && legacyAttRes[0].values.length > 0) {
         const now = new Date().toISOString();

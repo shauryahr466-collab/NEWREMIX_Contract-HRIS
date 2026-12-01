@@ -655,24 +655,21 @@ function resolveEmployeeForDeviceUser(ctx: SystemDirectoryContext, rawDevUserId:
 }
 
 function updateDeviceStatsFromSqlite(db: any, punchDb: any, overrides?: Map<string, Partial<any>>) {
-  const statsByDev = new Map<string, { logs: number; users: Set<string> }>();
+  const statsByDev = new Map<string, { logs: number; usersCount: number }>();
   let totalSystemLogs = 0;
 
   try {
-    const pRes = punchDb.exec('SELECT device_id, employee_id, employee_no FROM punch_logs');
-    if (pRes.length > 0) {
-      for (const r of pRes[0].values) {
+    const aggRes = punchDb.exec(
+      "SELECT device_id, COUNT(*), COUNT(DISTINCT COALESCE(NULLIF(employee_id, ''), employee_no)) FROM punch_logs GROUP BY device_id"
+    );
+    if (aggRes.length > 0) {
+      for (const r of aggRes[0].values) {
         const dId = String(r[0] || '').trim();
-        const eId = String(r[1] || r[2] || '').trim();
-        totalSystemLogs++;
+        const cnt = Number(r[1] || 0);
+        const usrCnt = Number(r[2] || 0);
+        totalSystemLogs += cnt;
         if (dId) {
-          let entry = statsByDev.get(dId);
-          if (!entry) {
-            entry = { logs: 0, users: new Set<string>() };
-            statsByDev.set(dId, entry);
-          }
-          entry.logs++;
-          if (eId) entry.users.add(eId);
+          statsByDev.set(dId, { logs: cnt, usersCount: usrCnt });
         }
       }
     }
@@ -702,7 +699,7 @@ function updateDeviceStatsFromSqlite(db: any, punchDb: any, overrides?: Map<stri
       ...devObj,
       ...extra,
       id: devId,
-      userCount: stats ? stats.users.size : Number(devObj.userCount || 0),
+      userCount: stats ? stats.usersCount : Number(devObj.userCount || 0),
       logCount: stats ? stats.logs : Number(devObj.logCount || 0),
       activeDirectoryUsers: activeEmpCount,
       totalSystemLogs
@@ -883,9 +880,9 @@ export async function reconcileSystemDataInSqlite(): Promise<{
       }
       mapStmt.free();
 
-      // 2. Promote unmapped rows inside Database.db punch_logs if employee now maps cleanly
+      // 2. Promote unmapped rows inside Database.db punch_logs if employee now maps cleanly (bounded batch)
       try {
-        const unmPunchRes = punchDb.exec("SELECT id, employee_no, punch_datetime, raw_data FROM punch_logs WHERE mapping_status = 'unmapped' OR employee_id = ''");
+        const unmPunchRes = punchDb.exec("SELECT id, employee_no, punch_datetime, raw_data FROM punch_logs WHERE mapping_status = 'unmapped' OR employee_id = '' LIMIT 5000");
         if (unmPunchRes.length > 0) {
           const promStmt = punchDb.prepare(
             "UPDATE punch_logs SET employee_id = ?, employee_name = ?, department = ?, mapping_status = 'mapped', raw_data = ? WHERE id = ?"
@@ -931,7 +928,7 @@ export async function reconcileSystemDataInSqlite(): Promise<{
       const updateUnmappedStmt = punchDb.prepare('UPDATE zk_unmapped_punches SET data = ? WHERE id = ?');
 
       try {
-        const uRes = punchDb.exec('SELECT id, data FROM zk_unmapped_punches');
+        const uRes = punchDb.exec(`SELECT id, data FROM zk_unmapped_punches WHERE data LIKE '%"pending"%' LIMIT 2000`);
         if (uRes.length > 0) {
           for (const row of uRes[0].values) {
             const uId = String(row[0]);

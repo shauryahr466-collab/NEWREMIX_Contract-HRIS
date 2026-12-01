@@ -99,7 +99,7 @@ function readConfigAndMasterHolidaysFromDb(db: any): {
 export function syncHolidaysMasterTableInDb(
   db: any,
   overrideHolidays?: HolidayMasterRecord[]
-): { syncedCount: number; holidays: HolidayMasterRecord[] } {
+): { syncedCount: number; holidays: HolidayMasterRecord[]; changed?: boolean } {
   const { settingsObj, masterRows } = readConfigAndMasterHolidaysFromDb(db);
 
   const nextSource =
@@ -108,6 +108,15 @@ export function syncHolidaysMasterTableInDb(
       : buildHolidayMasterMap(masterRows, Array.isArray(settingsObj.holidays) ? settingsObj.holidays : []);
 
   const unified = Array.from(nextSource.values()).sort((a, b) => a.date.localeCompare(b.date));
+  const settingsHolidaysLen = Array.isArray(settingsObj.holidays) ? settingsObj.holidays.length : 0;
+  const masterMapEqual =
+    !overrideHolidays &&
+    masterRows.length === unified.length &&
+    settingsHolidaysLen === unified.length;
+
+  if (masterMapEqual) {
+    return { syncedCount: unified.length, holidays: unified, changed: false };
+  }
 
   // Rewrite master holidays table cleanly so deletions and updates match authoritative settings
   db.run('DELETE FROM holidays');
@@ -142,7 +151,7 @@ export function syncHolidaysMasterTableInDb(
     }
   }
 
-  return { syncedCount: unified.length, holidays: unified };
+  return { syncedCount: unified.length, holidays: unified, changed: true };
 }
 
 export async function syncHolidaysMasterTableWithLock(
@@ -154,8 +163,10 @@ export async function syncHolidaysMasterTableWithLock(
     db.run('BEGIN TRANSACTION');
     const result = syncHolidaysMasterTableInDb(db, overrideHolidays);
     db.run('COMMIT');
-    saveSqliteDb();
-    return result;
+    if (result.changed) {
+      saveSqliteDb();
+    }
+    return { syncedCount: result.syncedCount, holidays: result.holidays };
   });
 }
 

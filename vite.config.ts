@@ -32,7 +32,18 @@ export default defineConfig(() => {
       // Do not modify—file watching is disabled to prevent flickering and CPU lag.
       hmr: process.env.DISABLE_HMR !== 'true',
       // Disable file watching when DISABLE_HMR is true to save CPU/disk I/O.
-      watch: process.env.DISABLE_HMR === 'true' ? null : {},
+      watch:
+        process.env.DISABLE_HMR === 'true'
+          ? null
+          : {
+              ignored: [
+                '**/Database.db*',
+                '**/Backups/**',
+                '**/Logs/**',
+                '**/Documents/**',
+                '**/local_hris_data/**',
+              ],
+            },
     },
   };
 });
